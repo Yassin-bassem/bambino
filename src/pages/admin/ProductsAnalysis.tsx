@@ -75,19 +75,14 @@ interface ProductStat {
 
 const DEFAULT_CATEGORIES = ['وسط', 'بيبى', 'محير', 'كبير'];
 
+const UNCATEGORIZED_VALUE = '__UNCATEGORIZED__';
+
 const getCategoryForProduct = (p: Product, map: Record<string, string>): string => {
   if (p.category && p.category.trim()) return p.category.trim();
   const c = String(p.code || '').trim();
   if (c && map[c]) return map[c];
   if (p.id && map[p.id]) return map[p.id];
-  
-  const name = String(p.name || '').trim();
-  if (name.includes('كبير')) return 'كبير';
-  if (name.includes('بيبى') || name.includes('بيبي')) return 'بيبى';
-  if (name.includes('محير')) return 'محير';
-  if (name.includes('وسط')) return 'وسط';
-  
-  return 'وسط';
+  return '';
 };
 
 const ProductsAnalysis = () => {
@@ -161,7 +156,7 @@ const ProductsAnalysis = () => {
       } else {
         const enriched = (prodsRes.data || []).map((p: Product) => ({
           ...p,
-          category: p.category || loadedMap[p.code] || getCategoryForProduct(p, loadedMap),
+          category: getCategoryForProduct(p, loadedMap) || null,
         }));
         setProducts(enriched);
       }
@@ -354,9 +349,13 @@ const ProductsAnalysis = () => {
   // Filtered & Sorted Product List for Display
   const displayedStats = useMemo(() => {
     let result = productStats.filter(stat => {
-      // Category Filter
-      if (selectedCategory !== 'ALL' && stat.category !== selectedCategory) {
-        return false;
+      // Category Filter (supports optional uncategorized group)
+      if (selectedCategory !== 'ALL') {
+        if (selectedCategory === UNCATEGORIZED_VALUE) {
+          if (stat.category) return false;
+        } else if (stat.category !== selectedCategory) {
+          return false;
+        }
       }
 
       // Sales Filter
@@ -750,6 +749,24 @@ const ProductsAnalysis = () => {
                 </Button>
               );
             })}
+            {(() => {
+              const uncatCount = products.filter(p => !getCategoryForProduct(p, categoryMap)).length;
+              if (uncatCount === 0) return null;
+              const isSel = selectedCategory === UNCATEGORIZED_VALUE;
+              return (
+                <Button
+                  size="sm"
+                  variant={isSel ? 'default' : 'outline'}
+                  className="rounded-full text-xs h-7 font-medium gap-1 shrink-0 border-dashed"
+                  onClick={() => setSelectedCategory(UNCATEGORIZED_VALUE)}
+                >
+                  <span>بدون تصنيف</span>
+                  <span className={`px-1.5 py-0.2 rounded-full text-[10px] ${isSel ? 'bg-primary-foreground/20 text-primary-foreground font-bold' : 'bg-muted text-muted-foreground'}`}>
+                    {uncatCount}
+                  </span>
+                </Button>
+              );
+            })()}
           </div>
         </div>
 

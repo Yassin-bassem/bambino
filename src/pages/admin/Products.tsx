@@ -1,8 +1,8 @@
-import { useEffect, useState, useRef } from 'react';
+import { useEffect, useMemo, useState, useRef } from 'react';
 import { 
   Plus, Edit2, Trash2, QrCode, Search, Package, Printer, 
   CheckSquare, Square, FileSpreadsheet, AlertTriangle, 
-  CheckCircle, XCircle, Sliders, Check
+  CheckCircle, XCircle, Sliders, Check, RefreshCw
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -16,6 +16,7 @@ import QRCode from 'qrcode';
 import * as XLSX from 'xlsx';
 import { useVersion } from '@/contexts/VersionContext';
 import ProductImage from '@/components/ProductImage';
+import ExcelImportDialog, { ExcelImportPayload } from '@/components/ExcelImportDialog';
 import { sendStockAlertTelegram } from '@/lib/telegramAlerts';
 
 interface Product {
@@ -40,6 +41,9 @@ interface ImportFailure {
 interface ImportReport {
   total: number;
   success: number;
+  added: number;
+  replaced: number;
+  updatedInPlace: number;
   failed: number;
   failures: ImportFailure[];
 }
@@ -82,19 +86,14 @@ const sortProductsAscending = (list: Product[]): Product[] => {
   });
 };
 
+export const UNCATEGORIZED_VALUE = '__UNCATEGORIZED__';
+
 export const getCategoryForProduct = (p: Product, map: Record<string, string>): string => {
   if (p.category && p.category.trim()) return p.category.trim();
   const code = String(p.code || '').trim();
   if (code && map[code]) return map[code];
   if (p.id && map[p.id]) return map[p.id];
-  
-  const name = String(p.name || '').trim();
-  if (name.includes('كبير')) return 'كبير';
-  if (name.includes('بيبى') || name.includes('بيبي')) return 'بيبى';
-  if (name.includes('محير')) return 'محير';
-  if (name.includes('وسط')) return 'وسط';
-  
-  return 'وسط';
+  return '';
 };
 
 const Products = () => {
@@ -138,8 +137,17 @@ const Products = () => {
   // Excel import state
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [isImporting, setIsImporting] = useState(false);
+  const [excelDialogOpen, setExcelDialogOpen] = useState(false);
+  const [excelWorkbook, setExcelWorkbook] = useState<XLSX.WorkBook | null>(null);
+  const [excelFileName, setExcelFileName] = useState('');
+  const [importProgress, setImportProgress] = useState<{ current: number; total: number } | null>(null);
   const [importReport, setImportReport] = useState<ImportReport | null>(null);
   const [reportDialogOpen, setReportDialogOpen] = useState(false);
+
+  const existingProductCodes = useMemo(
+    () => new Set(products.map((p) => String(p.code || '').trim()).filter(Boolean)),
+    [products]
+  );
 
   const [formData, setFormData] = useState({
     code: '',
@@ -199,8 +207,8 @@ const Products = () => {
         toast.error('فشل في تحميل المنتجات');
       } else {
         const enriched = (productsRes.data || []).map((p: Product) => {
-          const cat = p.category || loadedMap[p.code] || getCategoryForProduct(p, loadedMap);
-          return { ...p, category: cat };
+          const cat = getCategoryForProduct(p, loadedMap);
+          return { ...p, category: cat || null };
         });
         setProducts(sortProductsAscending(enriched));
       }
@@ -265,15 +273,26 @@ const Products = () => {
     return { width: found ? found.width : 50, height: found ? found.height : 30 };
   };
 
+  // Helper to check if a product matches a category filter (supports optional uncategorized group)
+  const matchesSelectedCategory = (p: Product, filterValue: string): boolean => {
+    if (filterValue === 'ALL') return true;
+    const cat = getCategoryForProduct(p, categoryMap);
+    if (filterValue === UNCATEGORIZED_VALUE) return !cat;
+    return cat === filterValue;
+  };
+
+  const uncategorizedCount = useMemo(
+    () => products.filter((p) => !getCategoryForProduct(p, categoryMap)).length,
+    [products, categoryMap]
+  );
+
   // Main list filtering
   const filteredProducts = products.filter((p) => {
     const matchesSearch = searchCode
       ? p.code.toLowerCase().includes(searchCode.toLowerCase()) ||
         p.name.toLowerCase().includes(searchCode.toLowerCase())
       : true;
-    const cat = getCategoryForProduct(p, categoryMap);
-    const matchesCategory = selectedCategory === 'ALL' || cat === selectedCategory;
-    return matchesSearch && matchesCategory;
+    return matchesSearch && matchesSelectedCategory(p, selectedCategory);
   });
 
   // Print list filtering
@@ -283,9 +302,7 @@ const Products = () => {
         ? p.code.toLowerCase().includes(printSearchCode.toLowerCase()) ||
           p.name.toLowerCase().includes(printSearchCode.toLowerCase())
         : true;
-      const cat = getCategoryForProduct(p, categoryMap);
-      const matchesCategory = printCategory === 'ALL' || cat === printCategory;
-      return matchesSearch && matchesCategory;
+      return matchesSearch && matchesSelectedCategory(p, printCategory);
     })
   );
 
@@ -306,11 +323,8 @@ const Products = () => {
         price: formData.price,
         stock_quantity: formData.stock_quantity,
         low_stock_threshold: formData.low_stock_threshold,
+        category: formData.category.trim() || null,
       };
-
-      if (formData.category) {
-        payload.category = formData.category.trim();
-      }
 
       let targetId = editingProduct?.id;
 
@@ -349,12 +363,27 @@ const Products = () => {
         toast.success('تم إضافة المنتج');
       }
 
-      // Persist category in settings map
-      if (formData.category) {
-        const cat = formData.category.trim();
+      // Persist or clear category in settings map
+      const cat = formData.category.trim();
+      const updatedMap = { ...categoryMap };
+      if (editingProduct?.code && editingProduct.code !== formData.code.trim()) {
+        delete updatedMap[editingProduct.code];
+      }
+      if (cat) {
         const updatedCats = categories.includes(cat) ? categories : [...categories, cat];
-        const updatedMap = { ...categoryMap, [formData.code]: cat, ...(targetId ? { [targetId]: cat } : {}) };
+        updatedMap[formData.code.trim()] = cat;
+        if (targetId) updatedMap[targetId] = cat;
         await saveCategoryUpdate(updatedCats, updatedMap);
+      } else {
+        const hadKey =
+          formData.code.trim() in updatedMap ||
+          (targetId ? targetId in updatedMap : false) ||
+          (editingProduct?.code ? editingProduct.code in updatedMap : false);
+        if (hadKey) {
+          delete updatedMap[formData.code.trim()];
+          if (targetId) delete updatedMap[targetId];
+          await saveCategoryUpdate(categories, updatedMap);
+        }
       }
 
       // Check stock alert
@@ -401,159 +430,219 @@ const Products = () => {
     }
   };
 
-  // Excel Sheet Import logic
-  const handleExcelImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Step 1: Read Excel file and open interactive column mapper dialog
+  const handleExcelFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !activeVersion) return;
-
-    setIsImporting(true);
-    toast.info('جاري قراءة واستيراد ملف الإكسيل...');
 
     try {
       const buffer = await file.arrayBuffer();
       const workbook = XLSX.read(buffer, { type: 'array' });
-      const firstSheetName = workbook.SheetNames[0];
-      const worksheet = workbook.Sheets[firstSheetName];
 
-      const rawRows = XLSX.utils.sheet_to_json<Record<string, any>>(worksheet, { defval: '' });
-
-      if (rawRows.length === 0) {
-        toast.error('ملف الإكسيل فارغ');
-        setIsImporting(false);
-        if (fileInputRef.current) fileInputRef.current.value = '';
+      if (!workbook.SheetNames || workbook.SheetNames.length === 0) {
+        toast.error('ملف الإكسيل لا يحتوي على أي أوراق عمل');
         return;
       }
 
-      const findValue = (row: Record<string, any>, keywords: string[]) => {
-        const key = Object.keys(row).find(k =>
-          keywords.some(kw => k.trim().toLowerCase() === kw.toLowerCase() || k.trim().toLowerCase().includes(kw.toLowerCase()))
-        );
-        return key !== undefined ? row[key] : undefined;
+      setExcelWorkbook(workbook);
+      setExcelFileName(file.name);
+      setExcelDialogOpen(true);
+    } catch (err: any) {
+      toast.error(`فشل في قراءة ملف الإكسيل: ${err.message || 'خطأ غير معروف'}`);
+    } finally {
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  // Step 2: Execute import using user-selected column mapping
+  const handleConfirmExcelImport = async (payload: ExcelImportPayload) => {
+    if (!activeVersion) return;
+
+    setIsImporting(true);
+    setImportProgress({ current: 0, total: payload.rows.length });
+
+    let addedCount = 0;
+    let replacedCount = 0;
+    let updatedInPlaceCount = 0;
+    let failCount = 0;
+    const failures: ImportFailure[] = [];
+    const newMap = { ...categoryMap };
+    const newCats = [...categories];
+    let supportsCategoryColumn = true;
+
+    const isCategoryColError = (err: any): boolean => {
+      if (!err) return false;
+      const msg = String(err.message || '').toLowerCase();
+      return msg.includes('category') && (err.code === 'PGRST204' || err.code === '42703' || msg.includes('column'));
+    };
+
+    const isForeignKeyError = (err: any): boolean => {
+      if (!err) return false;
+      const msg = String(err.message || '').toLowerCase();
+      return err.code === '23503' || msg.includes('foreign key') || msg.includes('violates foreign key');
+    };
+
+    const insertProductRow = async (row: ExcelImportPayload['rows'][number]): Promise<string | null> => {
+      const data: any = {
+        code: row.code,
+        name: row.name,
+        description: row.description,
+        price: row.price,
+        stock_quantity: row.stock_quantity,
+        low_stock_threshold: row.low_stock_threshold,
+        image_url: row.image_url,
+        version_id: activeVersion.id,
       };
+      if (supportsCategoryColumn) {
+        data.category = row.category || null;
+      }
 
-      let successCount = 0;
-      let failCount = 0;
-      const failures: ImportFailure[] = [];
-      const newMap = { ...categoryMap };
-      const newCats = [...categories];
+      let { data: inserted, error } = await supabase
+        .from('products')
+        .insert(data)
+        .select('id')
+        .single();
 
-      // Process rows
-      for (let i = 0; i < rawRows.length; i++) {
-        const row = rawRows[i];
-        const rowNum = i + 2;
+      if (error && isCategoryColError(error)) {
+        supportsCategoryColumn = false;
+        delete data.category;
+        const retry = await supabase
+          .from('products')
+          .insert(data)
+          .select('id')
+          .single();
+        inserted = retry.data;
+        error = retry.error;
+      }
 
-        const codeVal = findValue(row, ['الكود', 'كود', 'code', 'Code']);
-        const nameVal = findValue(row, ['الاسم', 'اسم', 'name', 'Name']);
-        const priceVal = findValue(row, ['السعر', 'سعر', 'price', 'Price']);
-        const descVal = findValue(row, ['السعر/عدد الثري', 'عدد الثري', 'الثري', 'description', 'الوصف', 'وصف']);
-        const stockVal = findValue(row, ['الكمية (قطع ليس ثريهات)', 'قطع ليس ثريهات', 'الكمية', 'كمية', 'stock', 'quantity']);
-        const thresholdVal = findValue(row, ['حد التنبيه', 'التنبيه', 'تنبيه', 'threshold']);
-        const catVal = findValue(row, ['المقاس', 'مقاس', 'size', 'Size', 'التصنيف', 'فئة', 'الفئة', 'القسم', 'قسم', 'category', 'Category']);
+      if (error) throw error;
+      return inserted?.id || null;
+    };
 
-        const code = codeVal !== undefined && codeVal !== null ? String(codeVal).trim() : '';
-        const name = nameVal !== undefined && nameVal !== null ? String(nameVal).trim() : '';
+    const updateProductRow = async (id: string, row: ExcelImportPayload['rows'][number]): Promise<void> => {
+      const data: any = {
+        code: row.code,
+        name: row.name,
+        description: row.description,
+        price: row.price,
+        stock_quantity: row.stock_quantity,
+        low_stock_threshold: row.low_stock_threshold,
+      };
+      if (row.image_url !== null) {
+        data.image_url = row.image_url;
+      }
+      if (supportsCategoryColumn) {
+        data.category = row.category || null;
+      }
 
-        if (!code) {
+      let { error } = await supabase.from('products').update(data).eq('id', id);
+
+      if (error && isCategoryColError(error)) {
+        supportsCategoryColumn = false;
+        delete data.category;
+        const retry = await supabase.from('products').update(data).eq('id', id);
+        error = retry.error;
+      }
+
+      if (error) throw error;
+    };
+
+    try {
+      // Fetch fresh list of existing product codes & IDs for this version
+      const { data: existingList } = await supabase
+        .from('products')
+        .select('id, code')
+        .eq('version_id', activeVersion.id);
+
+      const existingByCode = new Map<string, string>();
+      (existingList || []).forEach((item: { id: string; code: string }) => {
+        const cleanCode = String(item.code || '').trim();
+        if (cleanCode) existingByCode.set(cleanCode, item.id);
+      });
+
+      for (let i = 0; i < payload.rows.length; i++) {
+        const row = payload.rows[i];
+        setImportProgress({ current: i + 1, total: payload.rows.length });
+
+        if (row.validationError) {
           failCount++;
-          failures.push({ row: rowNum, name, reason: 'كود المنتج مفقود' });
+          failures.push({
+            row: row.rowNum,
+            code: row.code,
+            name: row.name,
+            reason: row.validationError,
+          });
           continue;
         }
 
-        if (!name) {
+        if (!row.code) {
           failCount++;
-          failures.push({ row: rowNum, code, reason: 'اسم المنتج مفقود' });
+          failures.push({ row: row.rowNum, name: row.name, reason: 'كود المنتج مفقود' });
           continue;
         }
 
-        const price = parseFloat(String(priceVal)) || 0;
-        const descRaw = descVal !== undefined && descVal !== null ? String(descVal).trim() : '';
-        let description = descRaw;
-        if (descRaw) {
-          if (descRaw.includes('/')) {
-            description = descRaw;
-          } else {
-            description = `${price}/${descRaw}`;
-          }
-        }
-        const stock_quantity = parseInt(String(stockVal)) || 0;
-        const low_stock_threshold = thresholdVal !== undefined && thresholdVal !== null && String(thresholdVal).trim() !== ''
-          ? parseInt(String(thresholdVal)) || 10
-          : 10;
-
-        let detectedCat = catVal ? String(catVal).trim() : '';
-        if (!detectedCat) {
-          detectedCat = getCategoryForProduct({ id: '', code, name, description, price, stock_quantity, low_stock_threshold, image_url: null }, categoryMap);
-        }
-        if (detectedCat && detectedCat !== 'عام') {
-          newMap[code] = detectedCat;
-          if (!newCats.includes(detectedCat)) {
-            newCats.push(detectedCat);
-          }
+        if (!row.name) {
+          failCount++;
+          failures.push({ row: row.rowNum, code: row.code, reason: 'اسم المنتج مفقود' });
+          continue;
         }
 
         try {
-          const { data: existing } = await supabase
-            .from('products')
-            .select('id')
-            .eq('version_id', activeVersion.id)
-            .eq('code', code)
-            .maybeSingle();
+          const existingId = existingByCode.get(row.code);
+          let savedId: string | null = null;
 
-          if (existing) {
-            const { error: updateError } = await supabase
-              .from('products')
-              .update({
-                name,
-                description,
-                price,
-                stock_quantity,
-                low_stock_threshold,
-                category: detectedCat || null,
-              })
-              .eq('id', existing.id);
-
-            if (updateError) {
-              await supabase
-                .from('products')
-                .update({ name, description, price, stock_quantity, low_stock_threshold })
-                .eq('id', existing.id);
-            }
-          } else {
-            const { error: insertError } = await supabase
-              .from('products')
-              .insert({
-                code,
-                name,
-                description,
-                price,
-                stock_quantity,
-                low_stock_threshold,
-                category: detectedCat || null,
-                version_id: activeVersion.id,
-              });
-
-            if (insertError) {
-              await supabase
-                .from('products')
-                .insert({
-                  code,
-                  name,
-                  description,
-                  price,
-                  stock_quantity,
-                  low_stock_threshold,
-                  version_id: activeVersion.id,
-                });
-            }
+          // Clear any previous category mapping for this code/id first
+          // so if the new row has no category, it stays uncategorized
+          delete newMap[row.code];
+          if (existingId) {
+            delete newMap[existingId];
           }
 
-          successCount++;
+          if (existingId) {
+            // Try removing the old product and inserting the new one
+            const { error: deleteError } = await supabase
+              .from('products')
+              .delete()
+              .eq('id', existingId);
+
+            if (deleteError) {
+              if (isForeignKeyError(deleteError)) {
+                // Referenced by past orders/returns/refunds: replace all data in-place
+                await updateProductRow(existingId, row);
+                savedId = existingId;
+                replacedCount++;
+                updatedInPlaceCount++;
+              } else {
+                throw deleteError;
+              }
+            } else {
+              // Successfully deleted old product; insert fresh new product row
+              savedId = await insertProductRow(row);
+              replacedCount++;
+            }
+          } else {
+            savedId = await insertProductRow(row);
+            addedCount++;
+          }
+
+          if (savedId) {
+            existingByCode.set(row.code, savedId);
+          }
+
+          // Only assign category if explicitly written in the sheet
+          if (row.category && row.category !== 'عام') {
+            newMap[row.code] = row.category;
+            if (savedId) newMap[savedId] = row.category;
+            if (!newCats.includes(row.category)) {
+              newCats.push(row.category);
+            }
+          }
         } catch (err: any) {
           failCount++;
           failures.push({
-            row: rowNum,
-            code,
-            name,
+            row: row.rowNum,
+            code: row.code,
+            name: row.name,
             reason: err.message || 'حدث خطأ أثناء الحفظ في قاعدة البيانات',
           });
         }
@@ -561,26 +650,32 @@ const Products = () => {
 
       await saveCategoryUpdate(newCats, newMap);
 
+      const totalSuccess = addedCount + replacedCount;
       setImportReport({
-        total: rawRows.length,
-        success: successCount,
+        total: payload.rows.length,
+        success: totalSuccess,
+        added: addedCount,
+        replaced: replacedCount,
+        updatedInPlace: updatedInPlaceCount,
         failed: failCount,
         failures,
       });
 
+      setExcelDialogOpen(false);
+      setExcelWorkbook(null);
       setReportDialogOpen(true);
       await loadProducts();
 
       if (failCount === 0) {
-        toast.success(`تم استيراد جميع المنتجات بنجاح (${successCount} منتج)`);
+        toast.success(`تم استيراد ${totalSuccess} منتج بنجاح (جديد: ${addedCount}، استبدال: ${replacedCount})`);
       } else {
-        toast.warning(`تم استيراد ${successCount} منتج وتخطي ${failCount} منتج`);
+        toast.warning(`تم استيراد ${totalSuccess} منتج وتخطي ${failCount} منتج`);
       }
     } catch (err: any) {
-      toast.error(`فشل في قراءة ملف الإكسيل: ${err.message || 'خطأ غير معروف'}`);
+      toast.error(`حدث خطأ أثناء الاستيراد: ${err.message || 'خطأ غير معروف'}`);
     } finally {
       setIsImporting(false);
-      if (fileInputRef.current) fileInputRef.current.value = '';
+      setImportProgress(null);
     }
   };
 
@@ -664,15 +759,17 @@ const Products = () => {
       const targetList = sortProductsAscending(
         cat === 'ALL'
           ? products
-          : products.filter(p => getCategoryForProduct(p, categoryMap) === cat)
+          : products.filter(p => matchesSelectedCategory(p, cat))
       );
 
+      const catLabel = cat === 'ALL' ? 'كل المنتجات' : cat === UNCATEGORIZED_VALUE ? 'بدون تصنيف' : cat;
+
       if (targetList.length === 0) {
-        toast.error(`لا توجد منتجات في فئة "${cat}"`);
+        toast.error(`لا توجد منتجات في فئة "${catLabel}"`);
         return;
       }
 
-      toast.info(`جاري تجهيز ${targetList.length} باركود لفئة "${cat === 'ALL' ? 'كل المنتجات' : cat}"...`);
+      toast.info(`جاري تجهيز ${targetList.length} باركود لفئة "${catLabel}"...`);
 
       const labelData = await Promise.all(
         targetList.map(async (product) => {
@@ -699,8 +796,7 @@ const Products = () => {
       const rangeProducts = sortProductsAscending(
         products.filter(p => {
           const num = parseInt(p.code.replace(/\D/g, ''));
-          const matchesCategory = printCategory === 'ALL' || getCategoryForProduct(p, categoryMap) === printCategory;
-          return !isNaN(num) && num >= start && num <= end && matchesCategory;
+          return !isNaN(num) && num >= start && num <= end && matchesSelectedCategory(p, printCategory);
         })
       );
 
@@ -947,7 +1043,7 @@ const Products = () => {
           <input
             type="file"
             ref={fileInputRef}
-            onChange={handleExcelImport}
+            onChange={handleExcelFileSelect}
             accept=".xlsx, .xls, .csv"
             className="hidden"
           />
@@ -1077,7 +1173,7 @@ const Products = () => {
                       }}
                       className="w-full h-10 px-3 rounded-md border border-input bg-background text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
                     >
-                      <option value="">-- اختر التصنيف --</option>
+                      <option value="">-- بدون تصنيف --</option>
                       {categories.map((cat) => (
                         <option key={cat} value={cat}>
                           {cat}
@@ -1158,6 +1254,19 @@ const Products = () => {
               </Button>
             );
           })}
+          {uncategorizedCount > 0 && (
+            <Button
+              variant={selectedCategory === UNCATEGORIZED_VALUE ? 'default' : 'outline'}
+              size="sm"
+              onClick={() => setSelectedCategory(UNCATEGORIZED_VALUE)}
+              className="rounded-full shrink-0 text-xs gap-1.5 h-8 font-medium border-dashed"
+            >
+              <span>بدون تصنيف</span>
+              <span className={`px-1.5 py-0.2 rounded-full text-[10px] ${selectedCategory === UNCATEGORIZED_VALUE ? 'bg-primary-foreground/20 text-primary-foreground font-bold' : 'bg-muted text-muted-foreground'}`}>
+                {uncategorizedCount}
+              </span>
+            </Button>
+          )}
         </div>
       </div>
 
@@ -1406,6 +1515,19 @@ const Products = () => {
                     </Button>
                   );
                 })}
+                {uncategorizedCount > 0 && (
+                  <Button
+                    variant={printCategory === UNCATEGORIZED_VALUE ? 'default' : 'outline'}
+                    size="sm"
+                    onClick={() => setPrintCategory(UNCATEGORIZED_VALUE)}
+                    className="rounded-full shrink-0 text-xs gap-1 h-7 border-dashed"
+                  >
+                    <span>بدون تصنيف</span>
+                    <span className={`px-1.5 py-0.2 rounded-full text-[10px] ${printCategory === UNCATEGORIZED_VALUE ? 'bg-primary-foreground/20 text-primary-foreground font-bold' : 'bg-muted text-muted-foreground'}`}>
+                      {uncategorizedCount}
+                    </span>
+                  </Button>
+                )}
               </div>
             </div>
 
@@ -1415,7 +1537,9 @@ const Products = () => {
                 <p className="text-xs font-bold text-foreground">
                   {printCategory === 'ALL'
                     ? `طباعة باركودات جميع المنتجات (${products.length} منتج)`
-                    : `طباعة جميع باركودات فئة "${printCategory}" (${products.filter(p => getCategoryForProduct(p, categoryMap) === printCategory).length} منتج)`}
+                    : printCategory === UNCATEGORIZED_VALUE
+                    ? `طباعة جميع باركودات المنتجات بدون تصنيف (${uncategorizedCount} منتج)`
+                    : `طباعة جميع باركودات فئة "${printCategory}" (${products.filter(p => matchesSelectedCategory(p, printCategory)).length} منتج)`}
                 </p>
                 <p className="text-[11px] text-muted-foreground">
                   طباعة دفعة واحدة فورية لجميع الباركودات في هذا التصنيف
@@ -1428,7 +1552,9 @@ const Products = () => {
                 <Printer className="h-4 w-4" />
                 {printCategory === 'ALL' 
                   ? `طباعة الكل (${products.length})` 
-                  : `طباعة فئة ${printCategory} (${products.filter(p => getCategoryForProduct(p, categoryMap) === printCategory).length})`}
+                  : printCategory === UNCATEGORIZED_VALUE
+                  ? `طباعة بدون تصنيف (${uncategorizedCount})`
+                  : `طباعة فئة ${printCategory} (${products.filter(p => matchesSelectedCategory(p, printCategory)).length})`}
               </Button>
             </div>
 
@@ -1513,9 +1639,11 @@ const Products = () => {
                       <div className="flex-1 min-w-0">
                         <div className="flex items-center gap-2">
                           <p className="font-semibold text-xs truncate">{product.name}</p>
-                          <Badge variant="outline" className="text-[9px] px-1 py-0 h-3.5">
-                            {pCat}
-                          </Badge>
+                          {pCat && pCat !== 'عام' && (
+                            <Badge variant="outline" className="text-[9px] px-1 py-0 h-3.5">
+                              {pCat}
+                            </Badge>
+                          )}
                         </div>
                         <p className="text-[11px] text-muted-foreground font-mono">#{product.code}</p>
                       </div>
@@ -1529,6 +1657,24 @@ const Products = () => {
         </DialogContent>
       </Dialog>
 
+      {/* Interactive Excel Column Mapping Dialog */}
+      <ExcelImportDialog
+        open={excelDialogOpen}
+        onOpenChange={(open) => {
+          setExcelDialogOpen(open);
+          if (!open && !isImporting) {
+            setExcelWorkbook(null);
+            setExcelFileName('');
+          }
+        }}
+        workbook={excelWorkbook}
+        fileName={excelFileName}
+        existingCodes={existingProductCodes}
+        isImporting={isImporting}
+        importProgress={importProgress}
+        onConfirmImport={handleConfirmExcelImport}
+      />
+
       {/* Excel Import Report Dialog */}
       <Dialog open={reportDialogOpen} onOpenChange={setReportDialogOpen}>
         <DialogContent className="max-w-lg max-h-[85vh] flex flex-col">
@@ -1541,16 +1687,22 @@ const Products = () => {
 
           {importReport && (
             <div className="space-y-4 overflow-y-auto pr-1">
-              <div className="grid grid-cols-3 gap-3">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                 <div className="border rounded-lg p-3 bg-muted/40 text-center">
                   <p className="text-xs text-muted-foreground">إجمالي الصفوف</p>
                   <p className="text-xl font-bold">{importReport.total}</p>
                 </div>
                 <div className="border border-emerald-200 bg-emerald-50 dark:bg-emerald-950/30 rounded-lg p-3 text-center">
                   <p className="text-xs text-emerald-700 dark:text-emerald-400 flex items-center justify-center gap-1">
-                    <CheckCircle className="h-3.5 w-3.5" /> الناجح
+                    <CheckCircle className="h-3.5 w-3.5" /> جديد
                   </p>
-                  <p className="text-xl font-bold text-emerald-700 dark:text-emerald-400">{importReport.success}</p>
+                  <p className="text-xl font-bold text-emerald-700 dark:text-emerald-400">{importReport.added}</p>
+                </div>
+                <div className="border border-amber-200 bg-amber-50 dark:bg-amber-950/30 rounded-lg p-3 text-center">
+                  <p className="text-xs text-amber-700 dark:text-amber-400 flex items-center justify-center gap-1">
+                    <RefreshCw className="h-3.5 w-3.5" /> استبدال
+                  </p>
+                  <p className="text-xl font-bold text-amber-700 dark:text-amber-400">{importReport.replaced}</p>
                 </div>
                 <div className="border border-rose-200 bg-rose-50 dark:bg-rose-950/30 rounded-lg p-3 text-center">
                   <p className="text-xs text-rose-700 dark:text-rose-400 flex items-center justify-center gap-1">
@@ -1559,6 +1711,12 @@ const Products = () => {
                   <p className="text-xl font-bold text-rose-700 dark:text-rose-400">{importReport.failed}</p>
                 </div>
               </div>
+
+              {importReport.updatedInPlace > 0 && (
+                <div className="p-2.5 bg-amber-50 dark:bg-amber-950/20 border border-amber-200 rounded-lg text-xs text-amber-800 dark:text-amber-300">
+                  ملاحظة: {importReport.updatedInPlace} منتج من المنتجات المستبدلة كان مرتبطاً بطلبات سابقة، لذلك تم تحديث بياناته كاملة من الشيت مع الحفاظ على سجل الطلبات.
+                </div>
+              )}
 
               {importReport.failures.length > 0 ? (
                 <div className="space-y-2">
