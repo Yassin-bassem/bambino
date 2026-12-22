@@ -1,6 +1,6 @@
-import { useEffect, useState, useRef } from 'react';
+import { useEffect, useMemo, useState, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Eye, Edit2, Trash2, FileText, Search, ShoppingCart, Plus, Minus, Copy, Printer, Undo2, Zap } from 'lucide-react';
+import { Eye, Edit2, Trash2, FileText, Search, ShoppingCart, Plus, Minus, Copy, Printer, Undo2, Zap, MessageCircle } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Card, CardContent } from '@/components/ui/card';
@@ -10,22 +10,34 @@ import { supabase } from '@/integrations/supabase/client';
 import { toast } from 'sonner';
 import logoImage from '@/assets/bambino-logo.jpg';
 import { useVersion } from '@/contexts/VersionContext';
-import { fetchSalesControl, canAddProductToCart } from '@/hooks/use-sales-control';
+import { fetchSalesControl } from '@/hooks/use-sales-control';
 import { Checkbox } from '@/components/ui/checkbox';
 import { sendStockAlertTelegram } from '@/lib/telegramAlerts';
-import { silentPrintHtml } from '@/lib/silentPrint';
 import { cn } from '@/lib/utils';
-import QRCode from 'qrcode';
 import QRScanner from '@/components/QRScanner';
-
-const generateQRCodeBase64 = async (text: string): Promise<string> => {
-  try {
-    return await QRCode.toDataURL(text, { margin: 1, width: 140 });
-  } catch (err) {
-    console.error('Failed to generate QR code:', err);
-    return '';
-  }
-};
+import ItemDiscountControl from '@/components/ItemDiscountControl';
+import {
+  ItemDiscount,
+  OrderDiscountsMap,
+  getDescriptionMultiplier,
+  calculateGrossItemTotal,
+  calculateDiscountAmount,
+  calculateNetItemTotal,
+  calculateOrderTotals,
+  formatDiscountLabel,
+  loadOrderDiscounts,
+  loadMultipleOrderDiscounts,
+  saveOrderDiscounts,
+  deleteOrderDiscounts,
+} from '@/lib/orderDiscounts';
+import {
+  getCachedLogoBase64,
+  generateQRCodeBase64,
+  openOrderWhatsApp,
+  buildSingleInvoiceBodyHtml,
+  wrapInvoiceDocument,
+  printInvoiceDocument,
+} from '@/lib/invoiceUtils';
 
 const getActiveStaffName = (): string | null => {
   const staffStr = sessionStorage.getItem('bambino_staff') || sessionStorage.getItem('babyland_staff');
@@ -81,6 +93,7 @@ interface Order {
   extra_info: string | null;
   staff_member_id: string | null;
   staff_member_name: string | null;
+  version_id?: string;
   items?: OrderItem[];
   refunds?: OrderRefund[];
 }
@@ -101,20 +114,9 @@ const statusColors: Record<string, string> = {
   cancelled: 'bg-red-100 text-red-800',
 };
 
-// Helper to get description multiplier (e.g., "250/10" => 10)
-const getDescriptionMultiplier = (description: string | null): number => {
-  if (!description) return 1;
-  const match = description.match(/(\d+)\/(\d+)/);
-  if (match) {
-    return parseInt(match[2]);
-  }
-  return 1;
-};
-
-// Calculate item total with description multiplier
+// Calculate item gross total with description multiplier
 const calculateItemTotal = (item: OrderItem): number => {
-  const multiplier = getDescriptionMultiplier(item.product_description);
-  return item.price * item.quantity * multiplier;
+  return calculateGrossItemTotal(item);
 };
 
 const Orders = () => {
@@ -123,6 +125,7 @@ const Orders = () => {
   const [orders, setOrders] = useState<Order[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
+  const [selectedDiscounts, setSelectedDiscounts] = useState<OrderDiscountsMap>({});
   const [adminItemDrafts, setAdminItemDrafts] = useState<Record<string, number | string>>({});
   const [viewDialogOpen, setViewDialogOpen] = useState(false);
   const [editDialogOpen, setEditDialogOpen] = useState(false);
@@ -131,10 +134,13 @@ const Orders = () => {
   const [addProductCode, setAddProductCode] = useState('');
   const [addRefundCode, setAddRefundCode] = useState('');
   const [selectedOrderIds, setSelectedOrderIds] = useState<Set<string>>(new Set());
+  const [visibleCount, setVisibleCount] = useState(30);
   const [autoPrintEnabled, setAutoPrintEnabled] = useState<boolean>(() => {
     return localStorage.getItem('expo_auto_print') === 'true';
   });
   const printedOrderIdsRef = useRef<Set<string>>(new Set());
+  const handledEditOrderRef = useRef<string | null>(null);
+  const realtimeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [duplicateCustomer, setDuplicateCustomer] = useState({
     customer_name: '',
     phone: '',
@@ -163,14 +169,15 @@ const Orders = () => {
     setSearchCode(q);
 
     const editOrderId = searchParams.get('editOrder');
-    if (editOrderId && orders.length > 0) {
+    if (editOrderId && orders.length > 0 && handledEditOrderRef.current !== editOrderId) {
       const isStaff = sessionStorage.getItem('bambino_staff') || sessionStorage.getItem('babyland_staff') || sessionStorage.getItem('bambino_admin') || sessionStorage.getItem('babyland_admin');
       if (!isStaff) {
         toast.error('عذراً، فتح الطلب للتعديل متاح فقط للموظفين المصرح لهم');
         return;
       }
       const matchingOrder = orders.find(o => o.id === editOrderId);
-      if (matchingOrder && (!selectedOrder || selectedOrder.id !== matchingOrder.id || !editDialogOpen)) {
+      if (matchingOrder) {
+        handledEditOrderRef.current = editOrderId;
         handleEdit(matchingOrder);
       }
     }
@@ -178,43 +185,48 @@ const Orders = () => {
 
   useEffect(() => {
     if (activeVersion) {
-      loadOrders();
+      loadOrders(true);
+
+      const scheduleRefresh = () => {
+        if (realtimeTimerRef.current) clearTimeout(realtimeTimerRef.current);
+        realtimeTimerRef.current = setTimeout(() => {
+          loadOrders(false);
+        }, 400);
+      };
 
       const channel = supabase
         .channel('orders-changes')
         .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'orders' }, async (payload) => {
-          loadOrders();
+          scheduleRefresh();
           const newOrder = payload.new as Order;
           if (newOrder && newOrder.id) {
             const isAutoPrintOn = localStorage.getItem('expo_auto_print') === 'true';
             if (isAutoPrintOn && !printedOrderIdsRef.current.has(newOrder.id)) {
               printedOrderIdsRef.current.add(newOrder.id);
               toast.success(`🖨️ طلب جديد #${newOrder.order_number} - جاري الطباعة تلقائياً...`);
-              const [items, refunds] = await Promise.all([
+              const [items, refunds, discounts] = await Promise.all([
                 loadOrderItems(newOrder.id),
                 loadOrderRefunds(newOrder.id),
+                loadOrderDiscounts(newOrder.id),
               ]);
-              generateInvoice({ ...newOrder, items, refunds });
+              generateInvoice({ ...newOrder, items, refunds }, discounts);
             }
           }
         })
-        .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'orders' }, () => {
-          loadOrders();
-        })
-        .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'orders' }, () => {
-          loadOrders();
-        })
+        .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'orders' }, scheduleRefresh)
+        .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'orders' }, scheduleRefresh)
         .subscribe();
 
       return () => {
+        if (realtimeTimerRef.current) clearTimeout(realtimeTimerRef.current);
         supabase.removeChannel(channel);
       };
     }
   }, [activeVersion]);
 
-  const loadOrders = async () => {
+  const loadOrders = async (showSpinner = true) => {
     if (!activeVersion) return;
-    setLoading(true);
+    if (showSpinner) setLoading(true);
     const { data, error } = await supabase
       .from('orders')
       .select('*')
@@ -226,7 +238,7 @@ const Orders = () => {
     } else {
       setOrders(data || []);
     }
-    setLoading(false);
+    if (showSpinner) setLoading(false);
   };
 
   const loadOrderItems = async (orderId: string) => {
@@ -245,21 +257,107 @@ const Orders = () => {
     return (data || []) as OrderRefund[];
   };
 
+  const syncOrderTotals = async (
+    order: Order,
+    items: OrderItem[],
+    refunds: OrderRefund[],
+    discounts: OrderDiscountsMap,
+    overrideStaffName?: string | null
+  ) => {
+    const { netSubtotal, total } = calculateOrderTotals(items, discounts, refunds, order.deposit_amount);
+    const updatedStaffName = overrideStaffName ?? (getActiveStaffName() || order.staff_member_name);
+    await supabase
+      .from('orders')
+      .update({
+        subtotal: netSubtotal,
+        total,
+        staff_member_name: updatedStaffName,
+      })
+      .eq('id', order.id);
+    return { netSubtotal, total, updatedStaffName };
+  };
+
   const handleView = async (order: Order) => {
-    const [items, refunds] = await Promise.all([loadOrderItems(order.id), loadOrderRefunds(order.id)]);
+    const [items, refunds, discounts] = await Promise.all([
+      loadOrderItems(order.id),
+      loadOrderRefunds(order.id),
+      loadOrderDiscounts(order.id),
+    ]);
+    setSelectedDiscounts(discounts);
     setSelectedOrder({ ...order, items, refunds });
     setViewDialogOpen(true);
   };
 
   const handleEdit = async (order: Order) => {
-    const [items, refunds] = await Promise.all([loadOrderItems(order.id), loadOrderRefunds(order.id)]);
+    const [items, refunds, discounts] = await Promise.all([
+      loadOrderItems(order.id),
+      loadOrderRefunds(order.id),
+      loadOrderDiscounts(order.id),
+    ]);
     const drafts: Record<string, number | string> = {};
     items.forEach((item: any) => {
       drafts[item.id] = item.quantity;
     });
     setAdminItemDrafts(drafts);
+    setSelectedDiscounts(discounts);
     setSelectedOrder({ ...order, items, refunds });
     setEditDialogOpen(true);
+  };
+
+  const handleSendWhatsApp = async (order: Order, preloadedDiscounts?: OrderDiscountsMap) => {
+    let items = order.items;
+    let refunds = order.refunds;
+    let discounts = preloadedDiscounts;
+
+    const tasks: Promise<any>[] = [];
+    if (!items) tasks.push(loadOrderItems(order.id).then((d) => { items = d; }));
+    if (!refunds) tasks.push(loadOrderRefunds(order.id).then((d) => { refunds = d; }));
+    if (!discounts) tasks.push(loadOrderDiscounts(order.id).then((d) => { discounts = d; }));
+    if (tasks.length > 0) await Promise.all(tasks);
+
+    const opened = openOrderWhatsApp(order, items || [], refunds || [], discounts || {});
+    if (!opened) {
+      toast.error('رقم الهاتف المسجل في الطلب غير صالح للإرسال عبر واتساب');
+    } else {
+      toast.success(`جاري فتح محادثة واتساب للعميل ${order.customer_name}`);
+    }
+  };
+
+  const handleUpdateItemDiscount = async (itemId: string, discount: ItemDiscount | null) => {
+    if (!selectedOrder) return;
+    const targetVersionId = activeVersion?.id || selectedOrder.version_id || '';
+    const nextDiscounts: OrderDiscountsMap = { ...selectedDiscounts };
+    if (discount && discount.value > 0) {
+      nextDiscounts[itemId] = discount;
+    } else {
+      delete nextDiscounts[itemId];
+    }
+
+    try {
+      await saveOrderDiscounts(selectedOrder.id, targetVersionId, nextDiscounts);
+      setSelectedDiscounts(nextDiscounts);
+
+      const items = selectedOrder.items || [];
+      const refunds = selectedOrder.refunds || [];
+      const { netSubtotal, total, updatedStaffName } = await syncOrderTotals(
+        selectedOrder,
+        items,
+        refunds,
+        nextDiscounts
+      );
+
+      setSelectedOrder({
+        ...selectedOrder,
+        subtotal: netSubtotal,
+        total,
+        staff_member_name: updatedStaffName,
+      });
+      toast.success(discount && discount.value > 0 ? 'تم تطبيق الخصم على المنتج' : 'تم إلغاء خصم المنتج');
+      loadOrders(false);
+    } catch (err) {
+      console.error('Failed to save item discount:', err);
+      toast.error('فشل في حفظ الخصم');
+    }
   };
 
   const handleDuplicate = async (order: Order) => {
@@ -371,8 +469,11 @@ const Orders = () => {
       }
     }
 
-    // Clean up refund rows linked to this order (no FK cascade)
-    await supabase.from('order_refunds').delete().eq('order_id', id);
+    // Clean up refund rows and saved item discounts linked to this order
+    await Promise.all([
+      supabase.from('order_refunds').delete().eq('order_id', id),
+      deleteOrderDiscounts(id),
+    ]);
 
     const { error } = await supabase.from('orders').delete().eq('id', id);
     if (error) {
@@ -381,7 +482,7 @@ const Orders = () => {
       // Reset order number sequence to continue from max existing order number
       await supabase.rpc('reset_order_number_sequence');
       toast.success('تم حذف الطلب');
-      loadOrders();
+      loadOrders(false);
     }
   };
 
@@ -455,22 +556,18 @@ const Orders = () => {
       });
       setAdminItemDrafts(drafts);
 
-      setSelectedOrder({ ...selectedOrder, items });
       setAddProductCode('');
       
-      // Update order totals with description multiplier & record staff editor
-      const activeStaff = getActiveStaffName();
-      const updatedStaffName = activeStaff || selectedOrder.staff_member_name;
-      const newSubtotal = items.reduce((sum, item) => sum + calculateItemTotal(item), 0);
-      const refundTotal = (selectedOrder.refunds || []).reduce((sum, r) => sum + calculateItemTotal(r as unknown as OrderItem), 0);
-      await supabase.from('orders').update({
-        subtotal: newSubtotal,
-        total: newSubtotal - refundTotal - selectedOrder.deposit_amount,
-        staff_member_name: updatedStaffName,
-      }).eq('id', selectedOrder.id);
+      // Update order totals with discounts & description multiplier & record staff editor
+      const { netSubtotal, total, updatedStaffName } = await syncOrderTotals(
+        selectedOrder,
+        items,
+        selectedOrder.refunds || [],
+        selectedDiscounts
+      );
       
-      setSelectedOrder({ ...selectedOrder, items, staff_member_name: updatedStaffName });
-      loadOrders();
+      setSelectedOrder({ ...selectedOrder, items, subtotal: netSubtotal, total, staff_member_name: updatedStaffName });
+      loadOrders(false);
     }
   };
 
@@ -493,6 +590,15 @@ const Orders = () => {
           stock_quantity: product.stock_quantity + (itemToRemove.quantity * mult)
         }).eq('id', itemToRemove.product_id);
       }
+
+      // Remove discount for deleted item if any
+      let nextDiscounts = selectedDiscounts;
+      if (selectedDiscounts[itemId]) {
+        nextDiscounts = { ...selectedDiscounts };
+        delete nextDiscounts[itemId];
+        setSelectedDiscounts(nextDiscounts);
+        await saveOrderDiscounts(selectedOrder.id, activeVersion?.id || selectedOrder.version_id || '', nextDiscounts);
+      }
       
       const items = await loadOrderItems(selectedOrder.id);
       const drafts: Record<string, number | string> = {};
@@ -500,22 +606,17 @@ const Orders = () => {
         drafts[item.id] = item.quantity;
       });
       setAdminItemDrafts(drafts);
-
-      setSelectedOrder({ ...selectedOrder, items });
       
-      // Update order totals with description multiplier & record staff editor
-      const activeStaff = getActiveStaffName();
-      const updatedStaffName = activeStaff || selectedOrder.staff_member_name;
-      const newSubtotal = items.reduce((sum, item) => sum + calculateItemTotal(item), 0);
-      const refundTotal = (selectedOrder.refunds || []).reduce((sum, r) => sum + calculateItemTotal(r as unknown as OrderItem), 0);
-      await supabase.from('orders').update({
-        subtotal: newSubtotal,
-        total: newSubtotal - refundTotal - selectedOrder.deposit_amount,
-        staff_member_name: updatedStaffName,
-      }).eq('id', selectedOrder.id);
+      // Update order totals with discounts & description multiplier & record staff editor
+      const { netSubtotal, total, updatedStaffName } = await syncOrderTotals(
+        selectedOrder,
+        items,
+        selectedOrder.refunds || [],
+        nextDiscounts
+      );
       
-      setSelectedOrder({ ...selectedOrder, items, staff_member_name: updatedStaffName });
-      loadOrders();
+      setSelectedOrder({ ...selectedOrder, items, subtotal: netSubtotal, total, staff_member_name: updatedStaffName });
+      loadOrders(false);
     }
   };
 
@@ -593,23 +694,18 @@ const Orders = () => {
         drafts[item.id] = item.quantity;
       });
       setAdminItemDrafts(drafts);
-
-      setSelectedOrder({ ...selectedOrder, items });
       
-      // Update order totals with description multiplier & record staff editor
-      const activeStaff = getActiveStaffName();
-      const updatedStaffName = activeStaff || selectedOrder.staff_member_name;
-      const newSubtotal = items.reduce((sum, item) => sum + calculateItemTotal(item), 0);
-      const refundTotal = (selectedOrder.refunds || []).reduce((sum, r) => sum + calculateItemTotal(r as unknown as OrderItem), 0);
-      await supabase.from('orders').update({
-        subtotal: newSubtotal,
-        total: newSubtotal - refundTotal - selectedOrder.deposit_amount,
-        staff_member_name: updatedStaffName,
-      }).eq('id', selectedOrder.id);
+      // Update order totals with discounts & description multiplier & record staff editor
+      const { netSubtotal, total, updatedStaffName } = await syncOrderTotals(
+        selectedOrder,
+        items,
+        selectedOrder.refunds || [],
+        selectedDiscounts
+      );
       
-      setSelectedOrder({ ...selectedOrder, items, staff_member_name: updatedStaffName });
+      setSelectedOrder({ ...selectedOrder, items, subtotal: netSubtotal, total, staff_member_name: updatedStaffName });
       toast.success('تم تحديث الكمية بنجاح');
-      loadOrders();
+      loadOrders(false);
       return true;
     }
   };
@@ -648,18 +744,15 @@ const Orders = () => {
     toast.success('تم إضافة منتج الاسترجاع');
     const refunds = await loadOrderRefunds(selectedOrder.id);
     const items = selectedOrder.items || [];
-    const activeStaff = getActiveStaffName();
-    const updatedStaffName = activeStaff || selectedOrder.staff_member_name;
-    const newSubtotal = items.reduce((sum, item) => sum + calculateItemTotal(item), 0);
-    const refundTotal = refunds.reduce((sum, r) => sum + calculateItemTotal(r as unknown as OrderItem), 0);
-    await supabase.from('orders').update({
-      subtotal: newSubtotal,
-      total: newSubtotal - refundTotal - selectedOrder.deposit_amount,
-      staff_member_name: updatedStaffName,
-    }).eq('id', selectedOrder.id);
-    setSelectedOrder({ ...selectedOrder, refunds, staff_member_name: updatedStaffName });
+    const { netSubtotal, total, updatedStaffName } = await syncOrderTotals(
+      selectedOrder,
+      items,
+      refunds,
+      selectedDiscounts
+    );
+    setSelectedOrder({ ...selectedOrder, refunds, subtotal: netSubtotal, total, staff_member_name: updatedStaffName });
     setAddRefundCode('');
-    loadOrders();
+    loadOrders(false);
   };
 
   const handleUpdateRefundQuantity = async (refundId: string, quantity: number) => {
@@ -671,14 +764,14 @@ const Orders = () => {
     }
     const refunds = await loadOrderRefunds(selectedOrder.id);
     const items = selectedOrder.items || [];
-    const newSubtotal = items.reduce((sum, item) => sum + calculateItemTotal(item), 0);
-    const refundTotal = refunds.reduce((sum, r) => sum + calculateItemTotal(r as unknown as OrderItem), 0);
-    await supabase.from('orders').update({
-      subtotal: newSubtotal,
-      total: newSubtotal - refundTotal - selectedOrder.deposit_amount,
-    }).eq('id', selectedOrder.id);
-    setSelectedOrder({ ...selectedOrder, refunds });
-    loadOrders();
+    const { netSubtotal, total } = await syncOrderTotals(
+      selectedOrder,
+      items,
+      refunds,
+      selectedDiscounts
+    );
+    setSelectedOrder({ ...selectedOrder, refunds, subtotal: netSubtotal, total });
+    loadOrders(false);
   };
 
   const handleRemoveRefund = async (refundId: string) => {
@@ -690,216 +783,37 @@ const Orders = () => {
     }
     const refunds = await loadOrderRefunds(selectedOrder.id);
     const items = selectedOrder.items || [];
-    const newSubtotal = items.reduce((sum, item) => sum + calculateItemTotal(item), 0);
-    const refundTotal = refunds.reduce((sum, r) => sum + calculateItemTotal(r as unknown as OrderItem), 0);
-    await supabase.from('orders').update({
-      subtotal: newSubtotal,
-      total: newSubtotal - refundTotal - selectedOrder.deposit_amount,
-    }).eq('id', selectedOrder.id);
-    setSelectedOrder({ ...selectedOrder, refunds });
-    loadOrders();
+    const { netSubtotal, total } = await syncOrderTotals(
+      selectedOrder,
+      items,
+      refunds,
+      selectedDiscounts
+    );
+    setSelectedOrder({ ...selectedOrder, refunds, subtotal: netSubtotal, total });
+    loadOrders(false);
   };
 
-  const getLogoBase64 = (): Promise<string> => {
-    return new Promise((resolve) => {
-      const img = new Image();
-      img.crossOrigin = 'anonymous';
-      img.onload = () => {
-        const canvas = document.createElement('canvas');
-        canvas.width = img.naturalWidth;
-        canvas.height = img.naturalHeight;
-        const ctx = canvas.getContext('2d');
-        ctx?.drawImage(img, 0, 0);
-        resolve(canvas.toDataURL('image/jpeg', 0.9));
-      };
-      img.onerror = () => resolve('');
-      img.src = logoImage;
-    });
-  };
-
-  const generateInvoice = async (order: Order) => {
+  const generateInvoice = async (order: Order, preloadedDiscounts?: OrderDiscountsMap) => {
     if (!order.items) return;
 
-    const refunds = order.refunds ?? (await loadOrderRefunds(order.id));
-    const logoBase64 = await getLogoBase64();
-    const qrCodeBase64 = await generateQRCodeBase64(`${window.location.origin}/edit-order?id=${order.id}`);
+    const [refunds, discounts, logoBase64, qrCodeBase64] = await Promise.all([
+      order.refunds ? Promise.resolve(order.refunds) : loadOrderRefunds(order.id),
+      preloadedDiscounts ? Promise.resolve(preloadedDiscounts) : loadOrderDiscounts(order.id),
+      getCachedLogoBase64(logoImage),
+      generateQRCodeBase64(`${window.location.origin}/edit-order?id=${order.id}`),
+    ]);
 
-    // Calculate totals with description multiplier
-    const calculatedSubtotal = order.items.reduce((sum, item) => sum + calculateItemTotal(item), 0);
-    const refundTotal = refunds.reduce((sum, r) => sum + calculateItemTotal(r as unknown as OrderItem), 0);
-    const calculatedTotal = calculatedSubtotal - refundTotal - order.deposit_amount;
-
-    const orderBranch = order.branch || (order.extra_info?.includes('نيلي') ? 'نيلي' : order.extra_info?.includes('العبور') ? 'العبور' : null);
-    const invoiceHtml = `
-      <!DOCTYPE html>
-      <html dir="rtl" lang="ar">
-      <head>
-        <meta charset="UTF-8">
-        <title>فاتورة رقم ${order.order_number}</title>
-        <style>
-          body { font-family: 'Cairo', Arial, sans-serif; padding: 10px; margin: 0; direction: rtl; font-size: 12px; line-height: 1.3; color: #222; }
-          .header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1.5px solid #822c2d; padding-bottom: 8px; margin-bottom: 10px; }
-          .header-brand { text-align: right; }
-          .header-brand img { max-height: 55px; width: auto; object-fit: contain; }
-          .header-title { text-align: center; flex: 1; }
-          .header-title h2 { margin: 0; font-size: 16px; color: #822c2d; font-weight: bold; }
-          .header-qr { text-align: center; }
-          .header-qr img { width: 75px; height: 75px; border: 1px solid #ccc; padding: 2px; border-radius: 4px; background: #fff; }
-          .info-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 15px; margin-bottom: 10px; background: #faf5f5; padding: 8px 10px; border-radius: 6px; border: 1px solid #ebdada; }
-          .info-grid p { margin: 2px 0; font-size: 11px; }
-          table { width: 100%; border-collapse: collapse; margin-bottom: 10px; }
-          th, td { border: 1px solid #ddd; padding: 4px 6px; text-align: right; font-size: 11px; }
-          th { background: #822c2d; color: white; font-weight: bold; padding: 5px 6px; }
-          tr:nth-child(even) { background-color: #fafafa; }
-          .totals { text-align: left; margin-top: 6px; font-size: 11px; }
-          .totals p { margin: 2px 0; }
-          .totals .total { font-size: 1.15em; font-weight: bold; color: #822c2d; }
-          .footer { margin-top: 15px; padding-top: 10px; border-top: 2px solid #822c2d; font-size: 11px; color: #222; }
-          @media print {
-            body { padding: 4px; font-size: 11px; }
-            .info-grid { background: none; border: 1px solid #ddd; }
-            @page { margin: 5mm; }
-          }
-        </style>
-      </head>
-      <body>
-        <div class="header">
-          <div class="header-brand">
-            ${logoBase64 ? `<img src="${logoBase64}" alt="Logo" />` : ''}
-          </div>
-          <div class="header-title">
-            <h2>فاتورة رقم ${order.order_number}</h2>
-          </div>
-          <div class="header-qr">
-            ${qrCodeBase64 ? `
-              <img src="${qrCodeBase64}" alt="QR Code" />
-            ` : ''}
-          </div>
-        </div>
-        <div class="info-grid">
-          <div>
-            <p><strong>العميل:</strong> ${order.customer_name}</p>
-            ${order.shop_name ? `<p><strong>المحل:</strong> ${order.shop_name}</p>` : ''}
-            <p><strong>الهاتف:</strong> ${order.phone}</p>
-            ${order.address ? `<p><strong>العنوان:</strong> ${order.address}</p>` : ''}
-          </div>
-          <div>
-            <p><strong>التاريخ:</strong> ${new Date(order.created_at).toLocaleDateString('ar-EG')}</p>
-            ${order.delivery_date ? `<p><strong>تاريخ التسليم:</strong> ${order.delivery_date}</p>` : ''}
-            ${order.shipping_company ? `<p><strong>شركة الشحن:</strong> ${order.shipping_company}</p>` : ''}
-            ${order.staff_member_name ? `<p><strong>البائع:</strong> ${order.staff_member_name}</p>` : ''}
-            ${order.extra_info ? `<p><strong>ملاحظات:</strong> ${order.extra_info}</p>` : ''}
-          </div>
-        </div>
-        <table>
-          <thead>
-            <tr>
-              <th>الكود</th>
-              <th>المنتج</th>
-              <th>السعر</th>
-              <th>الكمية</th>
-              <th>الإجمالي</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${[...order.items].sort((a, b) => a.product_code.localeCompare(b.product_code, undefined, { numeric: true })).map(item => {
-              let displayQuantity = item.quantity;
-              const multiplier = getDescriptionMultiplier(item.product_description);
-              if (multiplier > 1) {
-                displayQuantity = item.quantity * multiplier;
-              }
-              const itemTotal = calculateItemTotal(item);
-              return `
-                <tr>
-                  <td>${item.product_code}</td>
-                  <td>${item.product_name}</td>
-                  <td>${item.price} ج.م</td>
-                  <td>${displayQuantity}</td>
-                  <td>${itemTotal.toFixed(2)} ج.م</td>
-                </tr>
-              `;
-            }).join('')}
-          </tbody>
-        </table>
-        ${refunds.length > 0 ? `
-          <h3 style="color:#dc2626;margin:8px 0 4px;font-size:12px;">منتجات الاسترجاع</h3>
-          <table>
-            <thead>
-              <tr>
-                <th>الكود</th>
-                <th>المنتج</th>
-                <th>السعر</th>
-                <th>الكمية</th>
-                <th>الإجمالي</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${[...refunds].sort((a, b) => a.product_code.localeCompare(b.product_code, undefined, { numeric: true })).map(r => {
-                const m = getDescriptionMultiplier(r.product_description);
-                const dq = m > 1 ? r.quantity * m : r.quantity;
-                const rt = calculateItemTotal(r as unknown as OrderItem);
-                return `
-                  <tr>
-                    <td>${r.product_code}</td>
-                    <td>${r.product_name}</td>
-                    <td>${r.price} ج.م</td>
-                    <td>${dq}</td>
-                    <td>${rt.toFixed(2)} ج.م</td>
-                  </tr>
-                `;
-              }).join('')}
-            </tbody>
-          </table>
-        ` : ''}
-        <div class="totals">
-          <p>الإجمالي الفرعي: ${calculatedSubtotal.toFixed(2)} ج.م</p>
-          ${refundTotal > 0 ? `<p style="color:#dc2626;">إجمالي الاسترجاع: -${refundTotal.toFixed(2)} ج.م</p>` : ''}
-          ${order.deposit_amount > 0 ? `<p>العربون (${order.deposit_method}): -${order.deposit_amount.toFixed(2)} ج.م</p>` : ''}
-          <p class="total">المطلوب: ${calculatedTotal.toFixed(2)} ج.م</p>
-        </div>
-        <div class="footer">
-          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; text-align: right; margin-bottom: 8px;">
-            <div style="background: #faf5f5; padding: 8px 10px; border-radius: 6px; border: 1px solid #ebdada;">
-              <p style="margin: 0 0 4px; font-weight: bold; color: #822c2d; font-size: 11.5px;">🏭 الإدارة والمصنع</p>
-              <p style="margin: 2px 0;"><strong>العنوان:</strong> الإسماعيلية، منطقة ٢٤ أكتوبر، قطعة هـ.</p>
-              <p style="margin: 2px 0;"><strong>التليفون والواتساب:</strong> <span dir="ltr">01124744442</span> - <span dir="ltr">01050215553</span></p>
-              <p style="margin: 2px 0;"><strong>التليفون الأرضي:</strong> <span dir="ltr">0643201988</span></p>
-            </div>
-            <div style="background: #faf5f5; padding: 8px 10px; border-radius: 6px; border: 1px solid #ebdada;">
-              <p style="margin: 0 0 4px; font-weight: bold; color: #822c2d; font-size: 11.5px;">🏢 معرض القاهرة</p>
-              <p style="margin: 2px 0;"><strong>العنوان:</strong> العبور، الحي التاسع، تقاطع شارع 110 مع شارع 100، مدخل رقم A4.</p>
-              <p style="margin: 2px 0;"><strong>التليفون:</strong> <span dir="ltr">01050215552</span></p>
-            </div>
-          </div>
-          <p style="margin: 4px 0 0; font-weight: bold; color: #822c2d; text-align: center;">شكراً لتعاملكم مع Bambino 🎀</p>
-        </div>
-      </body>
-      </html>
-    `;
-
-    const isMobile = /Android|iPhone|iPad|iPod|webOS|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
-
-    if (!isMobile) {
-      silentPrintHtml(invoiceHtml);
-      return;
-    }
-
-    // Mobile: inject print/close buttons into the HTML and open as a full-page overlay
-    const mobileHtml = invoiceHtml.replace('</body>', `
-      <div style="position:fixed;bottom:0;left:0;right:0;display:flex;gap:10px;padding:12px;background:#fff;border-top:2px solid #000;z-index:10000;justify-content:center;">
-        <button onclick="window.print()" style="flex:1;max-width:200px;padding:12px;font-size:16px;font-weight:bold;background:#2563eb;color:#fff;border:none;border-radius:8px;cursor:pointer;">🖨️ طباعة</button>
-        <button onclick="document.getElementById('mobile-invoice-overlay').remove()" style="flex:1;max-width:200px;padding:12px;font-size:16px;font-weight:bold;background:#ef4444;color:#fff;border:none;border-radius:8px;cursor:pointer;">✕ إغلاق</button>
-      </div>
-    </body>`);
-
-    const blob = new Blob([mobileHtml], { type: 'text/html' });
-    const url = URL.createObjectURL(blob);
-
-    const newTab = window.open(url, '_blank');
-    if (!newTab) {
-      window.location.href = url;
-    }
-    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    const bodyHtml = buildSingleInvoiceBodyHtml(
+      order,
+      order.items,
+      refunds,
+      discounts,
+      logoBase64,
+      qrCodeBase64,
+      false
+    );
+    const invoiceHtml = wrapInvoiceDocument(`فاتورة رقم ${order.order_number}`, bodyHtml);
+    printInvoiceDocument(invoiceHtml);
   };
 
   const toggleOrderSelection = (orderId: string) => {
@@ -926,164 +840,36 @@ const Orders = () => {
       return;
     }
 
-    const ordersWithItems = await Promise.all(
-      ordersToPrint.map(async (order) => {
-        const [items, refunds] = await Promise.all([
-          loadOrderItems(order.id),
-          loadOrderRefunds(order.id),
-        ]);
-        const qrCodeBase64 = await generateQRCodeBase64(`${window.location.origin}/edit-order?id=${order.id}`);
-        return { ...order, items, refunds, qrCodeBase64 };
-      })
-    );
+    const [logoBase64, discountsByOrder, ordersWithItems] = await Promise.all([
+      getCachedLogoBase64(logoImage),
+      loadMultipleOrderDiscounts(ordersToPrint.map(o => o.id)),
+      Promise.all(
+        ordersToPrint.map(async (order) => {
+          const [items, refunds, qrCodeBase64] = await Promise.all([
+            loadOrderItems(order.id),
+            loadOrderRefunds(order.id),
+            generateQRCodeBase64(`${window.location.origin}/edit-order?id=${order.id}`),
+          ]);
+          return { ...order, items, refunds, qrCodeBase64 };
+        })
+      ),
+    ]);
 
-    const logoBase64 = await getLogoBase64();
+    const allInvoicesHtml = ordersWithItems
+      .map((order) =>
+        buildSingleInvoiceBodyHtml(
+          order,
+          order.items,
+          order.refunds || [],
+          discountsByOrder[order.id] || {},
+          logoBase64,
+          order.qrCodeBase64,
+          true
+        )
+      )
+      .join('');
 
-    const allInvoicesHtml = ordersWithItems.map(order => {
-      const calculatedSubtotal = order.items.reduce((sum: number, item: OrderItem) => sum + calculateItemTotal(item), 0);
-      const refundTotal = (order.refunds || []).reduce((sum: number, r: OrderRefund) => sum + calculateItemTotal(r as unknown as OrderItem), 0);
-      const calculatedTotal = calculatedSubtotal - refundTotal - order.deposit_amount;
-
-      return `
-        <div style="page-break-after: always; padding: 10px;">
-          <div class="header" style="display:flex;justify-content:space-between;align-items:center;border-bottom:1.5px solid #822c2d;padding-bottom:8px;margin-bottom:10px;">
-            <div class="header-brand">
-              ${logoBase64 ? `<img src="${logoBase64}" alt="Logo" style="max-height:55px;width:auto;" />` : ''}
-            </div>
-            <div class="header-title" style="text-align:center;">
-              <h2 style="margin:0;font-size:16px;color:#822c2d;">فاتورة رقم ${order.order_number}</h2>
-            </div>
-            <div class="header-qr" style="text-align:center;">
-              ${order.qrCodeBase64 ? `
-                <img src="${order.qrCodeBase64}" alt="QR Code" style="width:75px;height:75px;border:1px solid #ccc;padding:2px;border-radius:4px;background:#fff;" />
-              ` : ''}
-            </div>
-          </div>
-          <div class="info-grid" style="display:grid;grid-template-columns:1fr 1fr;gap:4px 15px;margin-bottom:10px;background:#faf5f5;padding:8px 10px;border-radius:6px;border:1px solid #ebdada;">
-            <div>
-              <p style="margin:2px 0;font-size:11px;"><strong>العميل:</strong> ${order.customer_name}</p>
-              ${order.shop_name ? `<p style="margin:2px 0;font-size:11px;"><strong>المحل:</strong> ${order.shop_name}</p>` : ''}
-              <p style="margin:2px 0;font-size:11px;"><strong>الهاتف:</strong> ${order.phone}</p>
-              ${order.address ? `<p style="margin:2px 0;font-size:11px;"><strong>العنوان:</strong> ${order.address}</p>` : ''}
-            </div>
-            <div>
-              <p style="margin:2px 0;font-size:11px;"><strong>التاريخ:</strong> ${new Date(order.created_at).toLocaleDateString('ar-EG')}</p>
-              ${order.delivery_date ? `<p style="margin:2px 0;font-size:11px;"><strong>تاريخ التسليم:</strong> ${order.delivery_date}</p>` : ''}
-              ${order.shipping_company ? `<p style="margin:2px 0;font-size:11px;"><strong>شركة الشحن:</strong> ${order.shipping_company}</p>` : ''}
-              ${order.staff_member_name ? `<p style="margin:2px 0;font-size:11px;"><strong>البائع:</strong> ${order.staff_member_name}</p>` : ''}
-              ${order.extra_info ? `<p style="margin:2px 0;font-size:11px;"><strong>ملاحظات:</strong> ${order.extra_info}</p>` : ''}
-            </div>
-          </div>
-          <table>
-            <thead>
-              <tr>
-                <th>الكود</th>
-                <th>المنتج</th>
-                <th>السعر</th>
-                <th>الكمية</th>
-                <th>الإجمالي</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${[...order.items].sort((a: OrderItem, b: OrderItem) => a.product_code.localeCompare(b.product_code, undefined, { numeric: true })).map((item: OrderItem) => {
-                let displayQuantity = item.quantity;
-                const multiplier = getDescriptionMultiplier(item.product_description);
-                if (multiplier > 1) displayQuantity = item.quantity * multiplier;
-                const itemTotal = calculateItemTotal(item);
-                return `
-                  <tr>
-                    <td>${item.product_code}</td>
-                    <td>${item.product_name}</td>
-                    <td>${item.price} ج.م</td>
-                    <td>${displayQuantity}</td>
-                    <td>${itemTotal.toFixed(2)} ج.م</td>
-                  </tr>
-                `;
-              }).join('')}
-            </tbody>
-          </table>
-          ${(order.refunds || []).length > 0 ? `
-            <h3 style="color:#dc2626;margin:8px 0 4px;font-size:12px;">منتجات الاسترجاع</h3>
-            <table>
-              <thead>
-                <tr>
-                  <th>الكود</th>
-                  <th>المنتج</th>
-                  <th>السعر</th>
-                  <th>الكمية</th>
-                  <th>الإجمالي</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${[...(order.refunds || [])].sort((a: OrderRefund, b: OrderRefund) => a.product_code.localeCompare(b.product_code, undefined, { numeric: true })).map((r: OrderRefund) => {
-                  const m = getDescriptionMultiplier(r.product_description);
-                  const dq = m > 1 ? r.quantity * m : r.quantity;
-                  const rt = calculateItemTotal(r as unknown as OrderItem);
-                  return `
-                    <tr>
-                      <td>${r.product_code}</td>
-                      <td>${r.product_name}</td>
-                      <td>${r.price} ج.م</td>
-                      <td>${dq}</td>
-                      <td>${rt.toFixed(2)} ج.م</td>
-                    </tr>
-                  `;
-                }).join('')}
-              </tbody>
-            </table>
-          ` : ''}
-          <div class="totals" style="text-align:left;margin-top:6px;font-size:11px;">
-            <p style="margin:2px 0;">الإجمالي الفرعي: ${calculatedSubtotal.toFixed(2)} ج.م</p>
-            ${refundTotal > 0 ? `<p style="color:#dc2626;margin:2px 0;">إجمالي الاسترجاع: -${refundTotal.toFixed(2)} ج.م</p>` : ''}
-            ${order.deposit_amount > 0 ? `<p style="margin:2px 0;">العربون (${order.deposit_method}): -${order.deposit_amount.toFixed(2)} ج.م</p>` : ''}
-            <p class="total" style="font-size:1.15em;font-weight:bold;color:#822c2d;margin:2px 0;">المطلوب: ${calculatedTotal.toFixed(2)} ج.م</p>
-          </div>
-          <div class="footer" style="margin-top: 15px; padding-top: 10px; border-top: 2px solid #822c2d; font-size: 11px; color: #222;">
-            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; text-align: right; margin-bottom: 8px;">
-              <div style="background: #faf5f5; padding: 8px 10px; border-radius: 6px; border: 1px solid #ebdada;">
-                <p style="margin: 0 0 4px; font-weight: bold; color: #822c2d; font-size: 11.5px;">🏭 الإدارة والمصنع</p>
-                <p style="margin: 2px 0;"><strong>العنوان:</strong> الإسماعيلية، منطقة ٢٤ أكتوبر، قطعة هـ.</p>
-                <p style="margin: 2px 0;"><strong>التليفون والواتساب:</strong> <span dir="ltr">01124744442</span> - <span dir="ltr">01050215553</span></p>
-                <p style="margin: 2px 0;"><strong>التليفون الأرضي:</strong> <span dir="ltr">0643201988</span></p>
-              </div>
-              <div style="background: #faf5f5; padding: 8px 10px; border-radius: 6px; border: 1px solid #ebdada;">
-                <p style="margin: 0 0 4px; font-weight: bold; color: #822c2d; font-size: 11.5px;">🏢 معرض القاهرة</p>
-                <p style="margin: 2px 0;"><strong>العنوان:</strong> العبور، الحي التاسع، تقاطع شارع 110 مع شارع 100، مدخل رقم A4.</p>
-                <p style="margin: 2px 0;"><strong>التليفون:</strong> <span dir="ltr">01050215552</span></p>
-              </div>
-            </div>
-            <p style="margin: 4px 0 0; font-weight: bold; color: #822c2d; text-align: center;">شكراً لتعاملكم مع Bambino 🎀</p>
-          </div>
-        </div>
-      `;
-    }).join('');
-
-    const fullHtml = `
-      <!DOCTYPE html>
-      <html dir="rtl" lang="ar">
-      <head>
-        <meta charset="UTF-8">
-        <title>طباعة فواتير</title>
-        <style>
-          body { font-family: 'Cairo', Arial, sans-serif; padding: 10px; margin: 0; direction: rtl; font-size: 12px; line-height: 1.3; color: #222; }
-          table { width: 100%; border-collapse: collapse; margin-bottom: 10px; }
-          th, td { border: 1px solid #ddd; padding: 4px 6px; text-align: right; font-size: 11px; }
-          th { background: #822c2d; color: white; font-weight: bold; padding: 5px 6px; }
-          tr:nth-child(even) { background-color: #fafafa; }
-          @media print {
-            body { padding: 4px; font-size: 11px; }
-            div[style*="page-break-after"]:last-child { page-break-after: avoid; }
-            @page { margin: 5mm; }
-          }
-        </style>
-      </head>
-      <body>
-        ${allInvoicesHtml}
-      </body>
-      </html>
-    `;
-
-    silentPrintHtml(fullHtml);
+    printInvoiceDocument(wrapInvoiceDocument('طباعة فواتير', allInvoicesHtml));
   };
 
   const handleInvoiceScan = (scannedCode: string) => {
@@ -1111,14 +897,22 @@ const Orders = () => {
     }
   };
 
-  const filteredOrders = searchCode
-    ? orders.filter((o) => 
-        o.order_number.toString().includes(searchCode) ||
-        o.phone.includes(searchCode) ||
-        o.customer_name.toLowerCase().includes(searchCode.toLowerCase()) ||
-        (o.shop_name && o.shop_name.toLowerCase().includes(searchCode.toLowerCase()))
-      )
-    : orders;
+  const filteredOrders = useMemo(() => {
+    if (!searchCode.trim()) return orders;
+    const q = searchCode.trim().toLowerCase();
+    return orders.filter(
+      (o) =>
+        o.order_number.toString().includes(q) ||
+        o.phone.includes(q) ||
+        o.customer_name.toLowerCase().includes(q) ||
+        (o.shop_name && o.shop_name.toLowerCase().includes(q))
+    );
+  }, [orders, searchCode]);
+
+  const visibleOrders = useMemo(
+    () => filteredOrders.slice(0, visibleCount),
+    [filteredOrders, visibleCount]
+  );
 
   if (!activeVersion) {
     return <div className="text-center py-12 text-muted-foreground">جاري التحميل...</div>;
@@ -1179,10 +973,10 @@ const Orders = () => {
             />
             <span className="text-sm text-muted-foreground">تحديد الكل</span>
           </div>
-          {filteredOrders.map((order) => (
+          {visibleOrders.map((order) => (
             <Card key={order.id} className={`hover:shadow-baby transition-shadow ${selectedOrderIds.has(order.id) ? 'ring-2 ring-primary' : ''}`}>
               <CardContent className="p-4">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-4">
                     <Checkbox
                       checked={selectedOrderIds.has(order.id)}
@@ -1191,7 +985,7 @@ const Orders = () => {
                     <div className="text-3xl font-bold text-primary">#{order.order_number}</div>
                     <div>
                       <p className="font-bold">{order.customer_name}</p>
-                      <p className="text-sm text-muted-foreground">{order.phone}</p>
+                      <p className="text-sm text-muted-foreground" dir="ltr">{order.phone}</p>
                       <p className="text-xs text-muted-foreground">
                         📅 {new Date(order.created_at).toLocaleDateString('ar-EG', { year: 'numeric', month: 'short', day: 'numeric' })}
                       </p>
@@ -1214,30 +1008,43 @@ const Orders = () => {
                       })()}
                     </div>
                   </div>
-                  <div className="flex items-center gap-4">
+                  <div className="flex flex-wrap items-center gap-3">
                     <div className="text-left">
                       <Badge className={statusColors[order.status || 'pending'] || 'bg-amber-100 text-amber-800'}>
                         {statusLabels[order.status || 'pending'] || 'قيد الانتظار'}
                       </Badge>
                       <p className="text-lg font-bold text-primary mt-1">{(order.total || 0).toFixed(2)} ج.م</p>
                     </div>
-                    <div className="flex gap-2">
-                      <Button size="sm" variant="outline" onClick={() => handleView(order)}>
+                    <div className="flex flex-wrap gap-1.5">
+                      <Button size="sm" variant="outline" onClick={() => handleView(order)} title="عرض الطلب">
                         <Eye className="h-4 w-4" />
                       </Button>
-                      <Button size="sm" variant="outline" onClick={() => handleEdit(order)}>
+                      <Button size="sm" variant="outline" onClick={() => handleEdit(order)} title="تعديل الطلب">
                         <Edit2 className="h-4 w-4" />
                       </Button>
                       <Button size="sm" variant="outline" onClick={() => handleDuplicate(order)} title="نسخ الطلب">
                         <Copy className="h-4 w-4" />
                       </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="border-green-500 text-green-600 hover:bg-green-50 dark:hover:bg-green-950/30"
+                        onClick={() => handleSendWhatsApp(order)}
+                        title="إرسال الفاتورة على واتساب"
+                      >
+                        <MessageCircle className="h-4 w-4" />
+                      </Button>
                       <Button size="sm" variant="outline" onClick={async () => {
-                        const items = await loadOrderItems(order.id);
-                        generateInvoice({ ...order, items });
-                      }}>
+                        const [items, refunds, discounts] = await Promise.all([
+                          loadOrderItems(order.id),
+                          loadOrderRefunds(order.id),
+                          loadOrderDiscounts(order.id),
+                        ]);
+                        generateInvoice({ ...order, items, refunds }, discounts);
+                      }} title="طباعة الفاتورة">
                         <FileText className="h-4 w-4" />
                       </Button>
-                      <Button size="sm" variant="outline" className="text-destructive" onClick={() => handleDelete(order.id)}>
+                      <Button size="sm" variant="outline" className="text-destructive" onClick={() => handleDelete(order.id)} title="حذف الطلب">
                         <Trash2 className="h-4 w-4" />
                       </Button>
                     </div>
@@ -1246,6 +1053,17 @@ const Orders = () => {
               </CardContent>
             </Card>
           ))}
+          {filteredOrders.length > visibleCount && (
+            <div className="flex justify-center pt-2">
+              <Button
+                variant="outline"
+                onClick={() => setVisibleCount((prev) => prev + 30)}
+                className="gap-2"
+              >
+                عرض المزيد ({filteredOrders.length - visibleCount} طلب متبقي)
+              </Button>
+            </div>
+          )}
         </div>
       )}
 
@@ -1265,19 +1083,23 @@ const Orders = () => {
                 {selectedOrder.delivery_date && <div><strong>تاريخ التسليم:</strong> {selectedOrder.delivery_date}</div>}
                 {selectedOrder.shipping_company && <div><strong>شركة الشحن:</strong> {selectedOrder.shipping_company}</div>}
               </div>
-              <div className="border rounded-lg overflow-hidden">
+              <div className="border rounded-lg overflow-x-auto">
                 <table className="w-full text-sm">
                   <thead className="bg-muted">
                     <tr>
                       <th className="p-3 text-right">المنتج</th>
                       <th className="p-3 text-right">السعر</th>
                       <th className="p-3 text-right">الكمية</th>
+                      <th className="p-3 text-right">الخصم</th>
                       <th className="p-3 text-right">الإجمالي</th>
                     </tr>
                   </thead>
                   <tbody>
                     {selectedOrder.items?.map((item) => {
-                      const itemTotal = calculateItemTotal(item);
+                      const gross = calculateGrossItemTotal(item);
+                      const disc = selectedDiscounts[item.id];
+                      const discAmt = calculateDiscountAmount(gross, disc);
+                      const net = calculateNetItemTotal(item, disc);
                       return (
                         <tr key={item.id} className="border-t">
                           <td className="p-3">
@@ -1286,7 +1108,19 @@ const Orders = () => {
                           </td>
                           <td className="p-3">{item.price} ج.م</td>
                           <td className="p-3">{item.quantity}</td>
-                          <td className="p-3">{itemTotal.toFixed(2)} ج.م</td>
+                          <td className="p-3 text-emerald-700 font-medium text-xs">
+                            {discAmt > 0 && disc ? formatDiscountLabel(disc, gross) : '-'}
+                          </td>
+                          <td className="p-3">
+                            {discAmt > 0 ? (
+                              <div className="flex flex-col">
+                                <span className="text-[11px] line-through text-muted-foreground">{gross.toFixed(2)} ج.م</span>
+                                <span className="font-bold text-emerald-700">{net.toFixed(2)} ج.م</span>
+                              </div>
+                            ) : (
+                              `${gross.toFixed(2)} ج.م`
+                            )}
+                          </td>
                         </tr>
                       );
                     })}
@@ -1326,22 +1160,50 @@ const Orders = () => {
               )}
               <div className="text-left space-y-1">
                 {(() => {
-                  const calcSubtotal = selectedOrder.items?.reduce((sum, item) => sum + calculateItemTotal(item), 0) || 0;
-                  const refundTotal = (selectedOrder.refunds || []).reduce((sum, r) => sum + calculateItemTotal(r as unknown as OrderItem), 0);
-                  const calcTotal = calcSubtotal - refundTotal - selectedOrder.deposit_amount;
+                  const { grossSubtotal, totalDiscount, netSubtotal, refundTotal, total } = calculateOrderTotals(
+                    selectedOrder.items || [],
+                    selectedDiscounts,
+                    selectedOrder.refunds || [],
+                    selectedOrder.deposit_amount
+                  );
                   return (
                     <>
-                      <p>الإجمالي الفرعي: {calcSubtotal.toFixed(2)} ج.م</p>
+                      {totalDiscount > 0 ? (
+                        <>
+                          <p>الإجمالي قبل الخصم: {grossSubtotal.toFixed(2)} ج.م</p>
+                          <p className="text-emerald-700 font-bold">إجمالي الخصم: -{totalDiscount.toFixed(2)} ج.م</p>
+                          <p>الصافي بعد الخصم: {netSubtotal.toFixed(2)} ج.م</p>
+                        </>
+                      ) : (
+                        <p>الإجمالي الفرعي: {grossSubtotal.toFixed(2)} ج.م</p>
+                      )}
                       {refundTotal > 0 && (
                         <p className="text-destructive">إجمالي الاسترجاع: -{refundTotal.toFixed(2)} ج.م</p>
                       )}
                       {selectedOrder.deposit_amount > 0 && (
                         <p className="text-secondary">العربون: -{selectedOrder.deposit_amount.toFixed(2)} ج.م</p>
                       )}
-                      <p className="text-xl font-bold text-primary">المطلوب: {calcTotal.toFixed(2)} ج.م</p>
+                      <p className="text-xl font-bold text-primary">المطلوب: {total.toFixed(2)} ج.م</p>
                     </>
                   );
                 })()}
+              </div>
+              <div className="flex flex-wrap gap-2 pt-2 border-t">
+                <Button
+                  className="flex-1 gap-2"
+                  onClick={() => generateInvoice(selectedOrder, selectedDiscounts)}
+                >
+                  <Printer className="h-4 w-4" />
+                  طباعة الفاتورة
+                </Button>
+                <Button
+                  variant="outline"
+                  className="flex-1 gap-2 border-green-500 text-green-600 hover:bg-green-50 dark:hover:bg-green-950/30"
+                  onClick={() => handleSendWhatsApp(selectedOrder, selectedDiscounts)}
+                >
+                  <MessageCircle className="h-4 w-4" />
+                  إرسال على واتساب
+                </Button>
               </div>
             </div>
           )}
@@ -1602,9 +1464,12 @@ const Orders = () => {
                   variant="outline" 
                   className="w-full"
                   onClick={async () => {
-                    const calcSubtotal = selectedOrder.items?.reduce((sum, item) => sum + calculateItemTotal(item), 0) || 0;
-                    const refundTotal = (selectedOrder.refunds || []).reduce((sum, r) => sum + calculateItemTotal(r as unknown as OrderItem), 0);
-                    const calcTotal = calcSubtotal - refundTotal - selectedOrder.deposit_amount;
+                    const { netSubtotal, total } = calculateOrderTotals(
+                      selectedOrder.items || [],
+                      selectedDiscounts,
+                      selectedOrder.refunds || [],
+                      selectedOrder.deposit_amount
+                    );
                     const activeStaff = getActiveStaffName();
                     const updatedStaffName = activeStaff || selectedOrder.staff_member_name;
                     
@@ -1617,11 +1482,12 @@ const Orders = () => {
                       shipping_company: selectedOrder.shipping_company,
                       deposit_method: selectedOrder.deposit_method,
                       deposit_amount: selectedOrder.deposit_amount,
-                      total: calcTotal,
+                      subtotal: netSubtotal,
+                      total,
                       staff_member_name: updatedStaffName,
                     }).eq('id', selectedOrder.id);
                     
-                    setSelectedOrder({ ...selectedOrder, staff_member_name: updatedStaffName });
+                    setSelectedOrder({ ...selectedOrder, subtotal: netSubtotal, total, staff_member_name: updatedStaffName });
 
                     if (error) {
                       toast.error('فشل في حفظ التعديلات');
@@ -1692,27 +1558,31 @@ const Orders = () => {
                     إضافة
                   </Button>
                 </div>
-                <div className="border rounded-lg overflow-hidden">
+                <div className="border rounded-lg overflow-x-auto">
                   <table className="w-full text-sm">
                     <thead className="bg-muted">
                       <tr>
                         <th className="p-3 text-right">المنتج</th>
                         <th className="p-3 text-right">السعر</th>
                         <th className="p-3 text-right">الكمية</th>
+                        <th className="p-3 text-right">خصم المنتج (ج.م / %)</th>
                         <th className="p-3 text-right">الإجمالي</th>
                         <th className="p-3 text-right">إجراءات</th>
                       </tr>
                     </thead>
                     <tbody>
                       {selectedOrder.items?.map((item) => {
-                        const itemTotal = calculateItemTotal(item);
+                        const gross = calculateGrossItemTotal(item);
+                        const disc = selectedDiscounts[item.id];
+                        const discAmt = calculateDiscountAmount(gross, disc);
+                        const net = calculateNetItemTotal(item, disc);
                         return (
                           <tr key={item.id} className="border-t">
                             <td className="p-3">
                               <p className="font-medium">{item.product_name}</p>
                               <p className="text-xs text-muted-foreground">#{item.product_code}</p>
                             </td>
-                            <td className="p-3">{item.price} ج.م</td>
+                            <td className="p-3 whitespace-nowrap">{item.price} ج.م</td>
                             <td className="p-3">
                               <div className="flex items-center gap-1">
                                 <Button
@@ -1755,7 +1625,23 @@ const Orders = () => {
                                 </Button>
                               </div>
                             </td>
-                            <td className="p-3 font-bold">{itemTotal.toFixed(2)} ج.م</td>
+                            <td className="p-3">
+                              <ItemDiscountControl
+                                grossTotal={gross}
+                                discount={disc}
+                                onChange={(next) => handleUpdateItemDiscount(item.id, next)}
+                              />
+                            </td>
+                            <td className="p-3 whitespace-nowrap">
+                              {discAmt > 0 ? (
+                                <div className="flex flex-col">
+                                  <span className="text-[11px] line-through text-muted-foreground">{gross.toFixed(2)} ج.م</span>
+                                  <span className="font-bold text-emerald-700 dark:text-emerald-400">{net.toFixed(2)} ج.م</span>
+                                </div>
+                              ) : (
+                                <span className="font-bold">{gross.toFixed(2)} ج.م</span>
+                              )}
+                            </td>
                             <td className="p-3">
                               <Button size="sm" variant="ghost" className="text-destructive" onClick={() => handleRemoveItem(item.id)}>
                                 <Trash2 className="h-4 w-4" />
@@ -1771,22 +1657,51 @@ const Orders = () => {
 
               <div className="text-left space-y-1 border-t pt-4">
                 {(() => {
-                  const calcSubtotal = selectedOrder.items?.reduce((sum, item) => sum + calculateItemTotal(item), 0) || 0;
-                  const refundTotal = (selectedOrder.refunds || []).reduce((sum, r) => sum + calculateItemTotal(r as unknown as OrderItem), 0);
-                  const calcTotal = calcSubtotal - refundTotal - selectedOrder.deposit_amount;
+                  const { grossSubtotal, totalDiscount, netSubtotal, refundTotal, total } = calculateOrderTotals(
+                    selectedOrder.items || [],
+                    selectedDiscounts,
+                    selectedOrder.refunds || [],
+                    selectedOrder.deposit_amount
+                  );
                   return (
                     <>
-                      <p>الإجمالي الفرعي: {calcSubtotal.toFixed(2)} ج.م</p>
+                      {totalDiscount > 0 ? (
+                        <>
+                          <p>الإجمالي قبل الخصم: {grossSubtotal.toFixed(2)} ج.م</p>
+                          <p className="text-emerald-700 font-bold">إجمالي الخصم: -{totalDiscount.toFixed(2)} ج.م</p>
+                          <p>الصافي بعد الخصم: {netSubtotal.toFixed(2)} ج.م</p>
+                        </>
+                      ) : (
+                        <p>الإجمالي الفرعي: {grossSubtotal.toFixed(2)} ج.م</p>
+                      )}
                       {refundTotal > 0 && (
                         <p className="text-destructive">إجمالي الاسترجاع: -{refundTotal.toFixed(2)} ج.م</p>
                       )}
                       {selectedOrder.deposit_amount > 0 && (
                         <p className="text-secondary">العربون: -{selectedOrder.deposit_amount.toFixed(2)} ج.م</p>
                       )}
-                      <p className="text-xl font-bold text-primary">المطلوب: {calcTotal.toFixed(2)} ج.م</p>
+                      <p className="text-xl font-bold text-primary">المطلوب: {total.toFixed(2)} ج.م</p>
                     </>
                   );
                 })()}
+              </div>
+
+              <div className="flex flex-wrap gap-2 pt-2 border-t">
+                <Button
+                  className="flex-1 gap-2"
+                  onClick={() => generateInvoice(selectedOrder, selectedDiscounts)}
+                >
+                  <Printer className="h-4 w-4" />
+                  طباعة فاتورة جديدة
+                </Button>
+                <Button
+                  variant="outline"
+                  className="flex-1 gap-2 border-green-500 text-green-600 hover:bg-green-50 dark:hover:bg-green-950/30"
+                  onClick={() => handleSendWhatsApp(selectedOrder, selectedDiscounts)}
+                >
+                  <MessageCircle className="h-4 w-4" />
+                  إرسال الفاتورة على واتساب
+                </Button>
               </div>
             </div>
           )}

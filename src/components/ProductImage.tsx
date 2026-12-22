@@ -35,6 +35,8 @@ const ProductImage = ({ imageUrl, alt, size = 'md', className = '' }: ProductIma
         <img
           src={imageUrl}
           alt={alt}
+          loading="lazy"
+          decoding="async"
           className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-110"
         />
         {/* Zoom hint overlay */}

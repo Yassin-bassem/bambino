@@ -3,10 +3,8 @@ import { useNavigate, Link, Outlet, useLocation } from 'react-router-dom';
 import { Package, ShoppingCart, Users, BarChart3, LogOut, Wallet, SearchCode, FileText, Menu, X, Bell, UserCog, Settings, DatabaseBackup, SlidersHorizontal, CalendarDays, TrendingUp } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import bambinoLogo from '@/assets/bambino-logo.jpg';
-import { VersionProvider } from '@/contexts/VersionContext';
 import VersionSelector from '@/components/VersionSelector';
 import ChangePasswordDialog from '@/components/ChangePasswordDialog';
-import { maybeAutoDownloadBackup } from '@/lib/autoBackup';
 
 // Each nav item has a permission key
 const allNavItems = [
@@ -73,7 +71,15 @@ const AdminDashboard = () => {
     }
 
     setIsAuth(true);
-    maybeAutoDownloadBackup();
+
+    // Defer auto-backup so it never blocks initial dashboard rendering or pulls jszip eagerly
+    const timer = setTimeout(() => {
+      import('@/lib/autoBackup')
+        .then(({ maybeAutoDownloadBackup }) => maybeAutoDownloadBackup())
+        .catch(() => {});
+    }, 5000);
+
+    return () => clearTimeout(timer);
   }, [navigate]);
 
   const handleLogout = () => {
@@ -87,8 +93,7 @@ const AdminDashboard = () => {
   if (!isAuth) return null;
 
   return (
-    <VersionProvider>
-      <div className="min-h-screen bg-background flex">
+    <div className="min-h-screen bg-background flex">
         <Button
           variant="ghost"
           size="icon"
@@ -187,8 +192,7 @@ const AdminDashboard = () => {
         {isFullAdmin && (
           <ChangePasswordDialog open={showPasswordDialog} onOpenChange={setShowPasswordDialog} />
         )}
-      </div>
-    </VersionProvider>
+    </div>
   );
 };
 

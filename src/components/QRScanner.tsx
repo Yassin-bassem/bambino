@@ -1,8 +1,12 @@
-import { useState } from 'react';
-import { Scanner } from '@yudiel/react-qr-scanner';
+import { lazy, Suspense, useState } from 'react';
 import { QrCode, X, Camera } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+
+// Lazy-load the camera scanner library only when the user actually opens the scanner modal
+const LazyScanner = lazy(() =>
+  import('@yudiel/react-qr-scanner').then((mod) => ({ default: mod.Scanner }))
+);
 
 interface QRScannerProps {
   onScan: (code: string) => void;
@@ -50,15 +54,25 @@ const QRScanner = ({ onScan }: QRScannerProps) => {
           </DialogHeader>
           
           <div className="relative aspect-square w-full bg-foreground/5">
-            <Scanner
-              onScan={handleScan}
-              onError={handleError}
-              constraints={{ facingMode: 'environment' }}
-              styles={{
-                container: { width: '100%', height: '100%' },
-                video: { width: '100%', height: '100%', objectFit: 'cover' },
-              }}
-            />
+            {isOpen && (
+              <Suspense
+                fallback={
+                  <div className="flex items-center justify-center h-full text-sm text-muted-foreground">
+                    جاري تشغيل الكاميرا...
+                  </div>
+                }
+              >
+                <LazyScanner
+                  onScan={handleScan}
+                  onError={handleError}
+                  constraints={{ facingMode: 'environment' }}
+                  styles={{
+                    container: { width: '100%', height: '100%' },
+                    video: { width: '100%', height: '100%', objectFit: 'cover' },
+                  }}
+                />
+              </Suspense>
+            )}
             <div className="absolute inset-0 pointer-events-none">
               <div className="absolute inset-16 border-4 border-primary rounded-2xl opacity-50" />
               <div className="absolute top-16 left-16 w-8 h-8 border-t-4 border-l-4 border-primary rounded-tl-lg" />

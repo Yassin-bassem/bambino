@@ -6,9 +6,29 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
-import { ShoppingCart, Save, ArrowRight, Plus, Minus, Trash2, Undo2, CheckCircle2, User, Lock, KeyRound, Eye, EyeOff } from 'lucide-react';
+import { ShoppingCart, Save, ArrowRight, Plus, Minus, Trash2, CheckCircle2, User, Lock, KeyRound, Eye, EyeOff, Printer, MessageCircle } from 'lucide-react';
 import logoImage from '@/assets/bambino-logo.jpg';
-import { fetchSalesControl, canAddProductToCart } from '@/hooks/use-sales-control';
+import { fetchSalesControl } from '@/hooks/use-sales-control';
+import ItemDiscountControl from '@/components/ItemDiscountControl';
+import {
+  ItemDiscount,
+  OrderDiscountsMap,
+  getDescriptionMultiplier,
+  calculateGrossItemTotal,
+  calculateDiscountAmount,
+  calculateNetItemTotal,
+  calculateOrderTotals,
+  loadOrderDiscounts,
+  saveOrderDiscounts,
+} from '@/lib/orderDiscounts';
+import {
+  getCachedLogoBase64,
+  generateQRCodeBase64,
+  openOrderWhatsApp,
+  buildSingleInvoiceBodyHtml,
+  wrapInvoiceDocument,
+  printInvoiceDocument,
+} from '@/lib/invoiceUtils';
 
 interface OrderItem {
   id: string;
@@ -53,15 +73,8 @@ interface Order {
   refunds?: OrderRefund[];
 }
 
-const getDescriptionMultiplier = (description: string | null): number => {
-  if (!description) return 1;
-  const match = description.match(/(\d+)\/(\d+)/);
-  return match ? parseInt(match[2], 10) : 1;
-};
-
 const calculateItemTotal = (item: OrderItem): number => {
-  const multiplier = getDescriptionMultiplier(item.product_description);
-  return item.price * item.quantity * multiplier;
+  return calculateGrossItemTotal(item);
 };
 
 const QuickOrderEdit = () => {
@@ -70,6 +83,7 @@ const QuickOrderEdit = () => {
   const orderId = searchParams.get('id');
 
   const [order, setOrder] = useState<Order | null>(null);
+  const [discounts, setDiscounts] = useState<OrderDiscountsMap>({});
   const [itemDrafts, setItemDrafts] = useState<Record<string, number | string>>({});
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -179,9 +193,10 @@ const QuickOrderEdit = () => {
         return;
       }
 
-      const [itemsRes, refundsRes] = await Promise.all([
+      const [itemsRes, refundsRes, loadedDiscounts] = await Promise.all([
         supabase.from('order_items').select('*').eq('order_id', orderId),
         supabase.from('order_refunds').select('*').eq('order_id', orderId),
+        loadOrderDiscounts(orderId),
       ]);
 
       const loadedOrder: Order = {
@@ -195,6 +210,7 @@ const QuickOrderEdit = () => {
         drafts[item.id] = item.quantity;
       });
       setItemDrafts(drafts);
+      setDiscounts(loadedDiscounts);
 
       setOrder(loadedOrder);
       if (!editorName && loadedOrder.staff_member_name) {
@@ -272,16 +288,14 @@ const QuickOrderEdit = () => {
       toast.success(`تمت إضافة "${product.name}" للطلب`);
       setAddProductCode('');
 
-      // Immediately sync orders subtotal & total
+      // Immediately sync orders subtotal & total with discounts
       const updatedItems = insertedItem ? [...(order.items || []), insertedItem] : (order.items || []);
-      const calcSubtotal = updatedItems.reduce((sum, item) => sum + calculateItemTotal(item), 0);
-      const calcRefundTotal = (order.refunds || []).reduce((sum, r) => sum + calculateItemTotal(r as unknown as OrderItem), 0);
-      const calcTotal = calcSubtotal - calcRefundTotal - order.deposit_amount;
+      const { netSubtotal, total } = calculateOrderTotals(updatedItems, discounts, order.refunds || [], order.deposit_amount);
       const finalStaffName = editorName.trim() || order.staff_member_name || 'موظف مبيعات';
 
       await supabase.from('orders').update({
-        subtotal: calcSubtotal,
-        total: calcTotal,
+        subtotal: netSubtotal,
+        total,
         staff_member_name: finalStaffName,
       }).eq('id', order.id);
 
@@ -312,21 +326,92 @@ const QuickOrderEdit = () => {
         }).eq('id', itemToRemove.product_id);
       }
 
-      // Immediately sync orders subtotal & total
+      // Remove discount for deleted item if present
+      let nextDiscounts = discounts;
+      if (discounts[itemId]) {
+        nextDiscounts = { ...discounts };
+        delete nextDiscounts[itemId];
+        setDiscounts(nextDiscounts);
+        await saveOrderDiscounts(order.id, order.version_id, nextDiscounts);
+      }
+
+      // Immediately sync orders subtotal & total with discounts
       const remainingItems = (order.items || []).filter(i => i.id !== itemId);
-      const calcSubtotal = remainingItems.reduce((sum, item) => sum + calculateItemTotal(item), 0);
-      const calcRefundTotal = (order.refunds || []).reduce((sum, r) => sum + calculateItemTotal(r as unknown as OrderItem), 0);
-      const calcTotal = calcSubtotal - calcRefundTotal - order.deposit_amount;
+      const { netSubtotal, total } = calculateOrderTotals(remainingItems, nextDiscounts, order.refunds || [], order.deposit_amount);
       const finalStaffName = editorName.trim() || order.staff_member_name || 'موظف مبيعات';
 
       await supabase.from('orders').update({
-        subtotal: calcSubtotal,
-        total: calcTotal,
+        subtotal: netSubtotal,
+        total,
         staff_member_name: finalStaffName,
       }).eq('id', order.id);
 
       toast.success('تم حذف المنتج من الطلب');
       await loadOrder();
+    }
+  };
+
+  const handleUpdateItemDiscount = async (itemId: string, discount: ItemDiscount | null) => {
+    if (!order) return;
+    const nextDiscounts: OrderDiscountsMap = { ...discounts };
+    if (discount && discount.value > 0) {
+      nextDiscounts[itemId] = discount;
+    } else {
+      delete nextDiscounts[itemId];
+    }
+
+    try {
+      await saveOrderDiscounts(order.id, order.version_id, nextDiscounts);
+      setDiscounts(nextDiscounts);
+
+      const { netSubtotal, total } = calculateOrderTotals(
+        order.items || [],
+        nextDiscounts,
+        order.refunds || [],
+        order.deposit_amount
+      );
+      const finalStaffName = editorName.trim() || order.staff_member_name || 'موظف مبيعات';
+
+      await supabase.from('orders').update({
+        subtotal: netSubtotal,
+        total,
+        staff_member_name: finalStaffName,
+      }).eq('id', order.id);
+
+      setOrder({ ...order, subtotal: netSubtotal, total, staff_member_name: finalStaffName });
+      toast.success(discount && discount.value > 0 ? 'تم تطبيق الخصم على المنتج' : 'تم إلغاء خصم المنتج');
+    } catch (err) {
+      console.error('Failed to save discount:', err);
+      toast.error('فشل في حفظ الخصم');
+    }
+  };
+
+  const handlePrintInvoice = async () => {
+    if (!order) return;
+    const [logoBase64, qrCodeBase64] = await Promise.all([
+      getCachedLogoBase64(logoImage),
+      generateQRCodeBase64(`${window.location.origin}/edit-order?id=${order.id}`),
+    ]);
+
+    const bodyHtml = buildSingleInvoiceBodyHtml(
+      order,
+      order.items || [],
+      order.refunds || [],
+      discounts,
+      logoBase64,
+      qrCodeBase64,
+      false
+    );
+    printInvoiceDocument(wrapInvoiceDocument(`فاتورة رقم ${order.order_number}`, bodyHtml));
+  };
+
+  const handleSendWhatsApp = () => {
+    if (!order) return;
+    const ok = openOrderWhatsApp(order, order.items || [], order.refunds || [], discounts);
+    if (!ok) {
+      toast.error('رقم الهاتف المسجل في الطلب غير صالح للإرسال عبر واتساب');
+    } else {
+      toast.success(`جاري فتح محادثة واتساب للعميل ${order.customer_name}`);
     }
   };
 
@@ -406,16 +491,14 @@ const QuickOrderEdit = () => {
       return false;
     }
 
-    // Update order subtotal & total
+    // Update order subtotal & total with discounts
     const updatedItems = (order.items || []).map(i => i.id === itemId ? { ...i, quantity: newQuantity } : i);
-    const calcSubtotal = updatedItems.reduce((sum, item) => sum + calculateItemTotal(item), 0);
-    const calcRefundTotal = (order.refunds || []).reduce((sum, r) => sum + calculateItemTotal(r as unknown as OrderItem), 0);
-    const calcTotal = calcSubtotal - calcRefundTotal - order.deposit_amount;
+    const { netSubtotal, total } = calculateOrderTotals(updatedItems, discounts, order.refunds || [], order.deposit_amount);
     const finalStaffName = editorName.trim() || order.staff_member_name || 'موظف مبيعات';
 
     await supabase.from('orders').update({
-      subtotal: calcSubtotal,
-      total: calcTotal,
+      subtotal: netSubtotal,
+      total,
       staff_member_name: finalStaffName,
     }).eq('id', order.id);
 
@@ -476,9 +559,12 @@ const QuickOrderEdit = () => {
     if (!order) return;
     setSaving(true);
 
-    const calcSubtotal = order.items?.reduce((sum, item) => sum + calculateItemTotal(item), 0) || 0;
-    const calcRefundTotal = (order.refunds || []).reduce((sum, r) => sum + calculateItemTotal(r as unknown as OrderItem), 0);
-    const calcTotal = calcSubtotal - calcRefundTotal - order.deposit_amount;
+    const { netSubtotal, total } = calculateOrderTotals(
+      order.items || [],
+      discounts,
+      order.refunds || [],
+      order.deposit_amount
+    );
     const finalStaffName = editorName.trim() || order.staff_member_name || 'موظف مبيعات';
 
     const { error } = await supabase.from('orders').update({
@@ -490,8 +576,8 @@ const QuickOrderEdit = () => {
       shipping_company: order.shipping_company,
       deposit_method: order.deposit_method,
       deposit_amount: order.deposit_amount,
-      subtotal: calcSubtotal,
-      total: calcTotal,
+      subtotal: netSubtotal,
+      total,
       staff_member_name: finalStaffName,
     }).eq('id', order.id);
 
@@ -597,9 +683,12 @@ const QuickOrderEdit = () => {
     );
   }
 
-  const calcSubtotal = order.items?.reduce((sum, item) => sum + calculateItemTotal(item), 0) || 0;
-  const calcRefundTotal = (order.refunds || []).reduce((sum, r) => sum + calculateItemTotal(r as unknown as OrderItem), 0);
-  const calcTotal = calcSubtotal - calcRefundTotal - order.deposit_amount;
+  const { grossSubtotal, totalDiscount, netSubtotal, refundTotal: calcRefundTotal, total: calcTotal } = calculateOrderTotals(
+    order.items || [],
+    discounts,
+    order.refunds || [],
+    order.deposit_amount
+  );
 
   return (
     <div className="min-h-screen bg-gradient-to-b from-baby-blue-light/50 via-background to-baby-pink-light/30 p-4 md:p-8" dir="rtl">
@@ -768,6 +857,7 @@ const QuickOrderEdit = () => {
                     <th className="p-3 text-right">المنتج</th>
                     <th className="p-3 text-right">السعر</th>
                     <th className="p-3 text-right">الكمية</th>
+                    <th className="p-3 text-right">خصم المنتج (ج.م / %)</th>
                     <th className="p-3 text-right">الإجمالي</th>
                     <th className="p-3 text-right">حذف</th>
                   </tr>
@@ -775,14 +865,17 @@ const QuickOrderEdit = () => {
                 <tbody>
                   {order.items && order.items.length > 0 ? (
                     order.items.map((item) => {
-                      const itemTotal = calculateItemTotal(item);
+                      const gross = calculateGrossItemTotal(item);
+                      const disc = discounts[item.id];
+                      const discAmt = calculateDiscountAmount(gross, disc);
+                      const net = calculateNetItemTotal(item, disc);
                       return (
                         <tr key={item.id} className="border-t hover:bg-muted/20">
                           <td className="p-3">
                             <p className="font-bold">{item.product_name}</p>
                             <p className="text-xs text-muted-foreground">الكود: #{item.product_code}</p>
                           </td>
-                          <td className="p-3">{item.price} ج.م</td>
+                          <td className="p-3 whitespace-nowrap">{item.price} ج.م</td>
                           <td className="p-3">
                             <div className="flex items-center gap-1">
                               <Button
@@ -825,7 +918,23 @@ const QuickOrderEdit = () => {
                               </Button>
                             </div>
                           </td>
-                          <td className="p-3 font-bold text-primary">{itemTotal.toFixed(2)} ج.م</td>
+                          <td className="p-3">
+                            <ItemDiscountControl
+                              grossTotal={gross}
+                              discount={disc}
+                              onChange={(next) => handleUpdateItemDiscount(item.id, next)}
+                            />
+                          </td>
+                          <td className="p-3 whitespace-nowrap">
+                            {discAmt > 0 ? (
+                              <div className="flex flex-col">
+                                <span className="text-[11px] line-through text-muted-foreground">{gross.toFixed(2)} ج.م</span>
+                                <span className="font-bold text-emerald-700 dark:text-emerald-400">{net.toFixed(2)} ج.م</span>
+                              </div>
+                            ) : (
+                              <span className="font-bold text-primary">{gross.toFixed(2)} ج.م</span>
+                            )}
+                          </td>
                           <td className="p-3">
                             <Button size="sm" variant="ghost" className="text-destructive hover:bg-destructive/10" onClick={() => handleRemoveItem(item.id)}>
                               <Trash2 className="h-4 w-4" />
@@ -836,7 +945,7 @@ const QuickOrderEdit = () => {
                     })
                   ) : (
                     <tr>
-                      <td colSpan={5} className="p-4 text-center text-muted-foreground">لا توجد منتجات في هذا الطلب</td>
+                      <td colSpan={6} className="p-4 text-center text-muted-foreground">لا توجد منتجات في هذا الطلب</td>
                     </tr>
                   )}
                 </tbody>
@@ -849,10 +958,27 @@ const QuickOrderEdit = () => {
         <Card className="border-2 border-primary/30 shadow-baby-lg bg-card">
           <CardContent className="p-6 space-y-4">
             <div className="space-y-2 border-b pb-4 text-left">
-              <p className="text-sm text-muted-foreground flex justify-between">
-                <span>الإجمالي الفرعي:</span>
-                <span className="font-bold">{calcSubtotal.toFixed(2)} ج.م</span>
-              </p>
+              {totalDiscount > 0 ? (
+                <>
+                  <p className="text-sm text-muted-foreground flex justify-between">
+                    <span>الإجمالي قبل الخصم:</span>
+                    <span className="font-bold">{grossSubtotal.toFixed(2)} ج.م</span>
+                  </p>
+                  <p className="text-sm text-emerald-700 dark:text-emerald-400 flex justify-between">
+                    <span>إجمالي الخصم:</span>
+                    <span className="font-bold">-{totalDiscount.toFixed(2)} ج.م</span>
+                  </p>
+                  <p className="text-sm text-muted-foreground flex justify-between">
+                    <span>الصافي بعد الخصم:</span>
+                    <span className="font-bold">{netSubtotal.toFixed(2)} ج.م</span>
+                  </p>
+                </>
+              ) : (
+                <p className="text-sm text-muted-foreground flex justify-between">
+                  <span>الإجمالي الفرعي:</span>
+                  <span className="font-bold">{grossSubtotal.toFixed(2)} ج.م</span>
+                </p>
+              )}
               {calcRefundTotal > 0 && (
                 <p className="text-sm text-destructive flex justify-between">
                   <span>إجمالي الاسترجاع:</span>
@@ -869,6 +995,27 @@ const QuickOrderEdit = () => {
                 <span>المطلوب نهائياً:</span>
                 <span>{calcTotal.toFixed(2)} ج.م</span>
               </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={handlePrintInvoice}
+                className="py-6 text-base font-bold rounded-xl gap-2"
+              >
+                <Printer className="h-5 w-5" />
+                طباعة فاتورة جديدة
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={handleSendWhatsApp}
+                className="py-6 text-base font-bold rounded-xl gap-2 border-green-500 text-green-600 hover:bg-green-50 dark:hover:bg-green-950/30"
+              >
+                <MessageCircle className="h-5 w-5" />
+                إرسال الفاتورة على واتساب
+              </Button>
             </div>
 
             <Button

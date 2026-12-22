@@ -45,24 +45,25 @@ const Stats = () => {
     if (activeVersion) {
       loadStats();
 
-      // Realtime subscription to update statistics dynamically
+      // Debounced realtime subscription to avoid query storms during bulk edits/imports
+      let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+      const scheduleStatsRefresh = () => {
+        if (debounceTimer) clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(() => {
+          loadStats();
+        }, 500);
+      };
+
       const channel = supabase
         .channel('stats-realtime-changes')
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'orders' }, () => {
-          loadStats();
-        })
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'products' }, () => {
-          loadStats();
-        })
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'customers' }, () => {
-          loadStats();
-        })
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'stock_alerts' }, () => {
-          loadStats();
-        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'orders' }, scheduleStatsRefresh)
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'products' }, scheduleStatsRefresh)
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'customers' }, scheduleStatsRefresh)
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'stock_alerts' }, scheduleStatsRefresh)
         .subscribe();
 
       return () => {
+        if (debounceTimer) clearTimeout(debounceTimer);
         supabase.removeChannel(channel);
       };
     }
@@ -72,11 +73,11 @@ const Stats = () => {
     if (!activeVersion) return;
 
     const [products, orders, customers, alerts, lowStock] = await Promise.all([
-      supabase.from('products').select('id', { count: 'exact' }).eq('version_id', activeVersion.id),
+      supabase.from('products').select('id', { count: 'exact', head: true }).eq('version_id', activeVersion.id),
       supabase.from('orders').select('total, deposit_amount').eq('version_id', activeVersion.id),
-      supabase.from('customers').select('id', { count: 'exact' }).eq('version_id', activeVersion.id),
+      supabase.from('customers').select('id', { count: 'exact', head: true }).eq('version_id', activeVersion.id),
       supabase.from('stock_alerts').select('*').eq('version_id', activeVersion.id).order('created_at', { ascending: false }),
-      supabase.from('products').select('*').eq('version_id', activeVersion.id).filter('stock_quantity', 'lte', 10),
+      supabase.from('products').select('id, code, name, stock_quantity, low_stock_threshold').eq('version_id', activeVersion.id).filter('stock_quantity', 'lte', 10),
     ]);
 
     const totalRevenue = orders.data?.reduce((sum, o) => sum + (o.total || 0) + (o.deposit_amount || 0), 0) || 0;

@@ -18,4 +18,20 @@ export default defineConfig(({ mode }) => ({
       "@": path.resolve(__dirname, "./src"),
     },
   },
+  build: {
+    target: "es2020",
+    chunkSizeWarningLimit: 700,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          "react-vendor": ["react", "react-dom", "react-router-dom"],
+          "supabase-vendor": ["@supabase/supabase-js", "@tanstack/react-query"],
+          "xlsx-vendor": ["xlsx"],
+          "charts-vendor": ["recharts"],
+          "zip-vendor": ["jszip"],
+          "qr-vendor": ["qrcode"],
+        },
+      },
+    },
+  },
 }));
