@@ -13,6 +13,8 @@ interface ItemDiscountControlProps {
   discount?: ItemDiscount | null;
   onChange: (next: ItemDiscount | null) => Promise<void> | void;
   disabled?: boolean;
+  /** When true, updates immediately on every keystroke (ideal for local cart state). */
+  live?: boolean;
 }
 
 const ItemDiscountControl = ({
@@ -20,6 +22,7 @@ const ItemDiscountControl = ({
   discount,
   onChange,
   disabled = false,
+  live = false,
 }: ItemDiscountControlProps) => {
   const [type, setType] = useState<DiscountType>(discount?.type || 'amount');
   const [draft, setDraft] = useState<string>(discount?.value ? String(discount.value) : '');
@@ -94,11 +97,10 @@ const ItemDiscountControl = ({
             disabled={disabled || saving}
             onClick={() => handleToggleType('amount')}
             title="خصم بمبلغ ثابت (ج.م)"
-            className={`px-1.5 text-[10px] font-bold transition-colors ${
-              type === 'amount'
+            className={`px-1.5 text-[10px] font-bold transition-colors ${type === 'amount'
                 ? 'bg-emerald-600 text-white'
                 : 'bg-background text-muted-foreground hover:bg-muted'
-            }`}
+              }`}
           >
             ج.م
           </button>
@@ -107,11 +109,10 @@ const ItemDiscountControl = ({
             disabled={disabled || saving}
             onClick={() => handleToggleType('percent')}
             title="خصم بنسبة مئوية (%)"
-            className={`px-1.5 text-[10px] font-bold transition-colors flex items-center ${
-              type === 'percent'
+            className={`px-1.5 text-[10px] font-bold transition-colors flex items-center ${type === 'percent'
                 ? 'bg-emerald-600 text-white'
                 : 'bg-background text-muted-foreground hover:bg-muted'
-            }`}
+              }`}
           >
             <Percent className="h-2.5 w-2.5" />
           </button>
@@ -125,14 +126,26 @@ const ItemDiscountControl = ({
           placeholder="0"
           value={draft}
           disabled={disabled || saving}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => {
+            const raw = e.target.value;
+            setDraft(raw);
+            if (live) {
+              const val = parseFloat(raw);
+              if (!raw.trim() || isNaN(val) || val <= 0) {
+                onChange(null);
+              } else {
+                const clamped = type === 'percent' ? Math.min(100, val) : Math.min(grossTotal, val);
+                onChange({ type, value: clamped });
+              }
+            }
+          }}
           onBlur={() => {
-            if (isDirty) commit(type, draft);
+            if (!live && isDirty) commit(type, draft);
           }}
           onKeyDown={(e) => {
             if (e.key === 'Enter') {
               e.preventDefault();
-              commit(type, draft);
+              if (!live) commit(type, draft);
               (e.target as HTMLInputElement).blur();
             }
           }}
@@ -140,7 +153,7 @@ const ItemDiscountControl = ({
           dir="ltr"
         />
 
-        {isDirty ? (
+        {!live && isDirty ? (
           <Button
             type="button"
             size="icon"

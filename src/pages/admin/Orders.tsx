@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Eye, Edit2, Trash2, FileText, Search, ShoppingCart, Plus, Minus, Copy, Printer, Undo2, Zap, MessageCircle } from 'lucide-react';
+import { Eye, Edit2, Trash2, FileText, Search, ShoppingCart, Plus, Minus, Copy, Printer, Undo2, Zap, MessageCircle, RotateCcw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Card, CardContent } from '@/components/ui/card';
@@ -38,6 +38,13 @@ import {
   wrapInvoiceDocument,
   printInvoiceDocument,
 } from '@/lib/invoiceUtils';
+import {
+  DeletedOrderSnapshot,
+  saveDeletedOrderSnapshot,
+  loadDeletedOrders,
+  restoreDeletedOrder,
+  permanentlyDeleteSnapshot,
+} from '@/lib/deletedOrders';
 
 const getActiveStaffName = (): string | null => {
   const staffStr = sessionStorage.getItem('bambino_staff') || sessionStorage.getItem('babyland_staff');
@@ -123,6 +130,10 @@ const Orders = () => {
   const [searchParams] = useSearchParams();
   const { activeVersion } = useVersion();
   const [orders, setOrders] = useState<Order[]>([]);
+  const [deletedOrders, setDeletedOrders] = useState<DeletedOrderSnapshot[]>([]);
+  const [activeTab, setActiveTab] = useState<'active' | 'deleted'>('active');
+  const [loadingDeleted, setLoadingDeleted] = useState(false);
+  const [restoringOrderId, setRestoringOrderId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
   const [selectedDiscounts, setSelectedDiscounts] = useState<OrderDiscountsMap>({});
@@ -186,6 +197,7 @@ const Orders = () => {
   useEffect(() => {
     if (activeVersion) {
       loadOrders(true);
+      loadDeletedOrdersList();
 
       const scheduleRefresh = () => {
         if (realtimeTimerRef.current) clearTimeout(realtimeTimerRef.current);
@@ -239,6 +251,17 @@ const Orders = () => {
       setOrders(data || []);
     }
     if (showSpinner) setLoading(false);
+  };
+
+  const loadDeletedOrdersList = async () => {
+    if (!activeVersion) return;
+    setLoadingDeleted(true);
+    try {
+      const list = await loadDeletedOrders(activeVersion.id);
+      setDeletedOrders(list);
+    } finally {
+      setLoadingDeleted(false);
+    }
   };
 
   const loadOrderItems = async (orderId: string) => {
@@ -453,36 +476,117 @@ const Orders = () => {
   };
 
   const handleDelete = async (id: string) => {
-    if (!confirm('هل أنت متأكد من حذف هذا الطلب؟')) return;
+    if (!confirm('هل أنت متأكد من نقل هذا الطلب إلى المحذوفة مؤخراً؟ (يمكنك استعادته لاحقاً)')) return;
 
-    // First get order items to restore stock
-    const items = await loadOrderItems(id);
-    
-    // Restore stock for all items
-    for (const item of items) {
-      const { data: product } = await supabase.from('products').select('stock_quantity, description').eq('id', item.product_id).single();
-      if (product) {
-        const mult = getDescriptionMultiplier(item.product_description || product.description);
-        await supabase.from('products').update({
-          stock_quantity: product.stock_quantity + (item.quantity * mult)
-        }).eq('id', item.product_id);
-      }
+    const orderToDelete = orders.find((o) => o.id === id);
+    const targetVersionId = activeVersion?.id || orderToDelete?.version_id;
+    if (!targetVersionId) {
+      toast.error('لا توجد نسخة نشطة');
+      return;
     }
 
-    // Clean up refund rows and saved item discounts linked to this order
-    await Promise.all([
-      supabase.from('order_refunds').delete().eq('order_id', id),
-      deleteOrderDiscounts(id),
-    ]);
+    try {
+      // Gather full snapshot so the order can be completely restored later
+      const [orderRes, items, refunds, discounts, depositsRes] = await Promise.all([
+        supabase.from('orders').select('*').eq('id', id).maybeSingle(),
+        loadOrderItems(id),
+        loadOrderRefunds(id),
+        loadOrderDiscounts(id),
+        supabase.from('deposits').select('*').eq('order_id', id),
+      ]);
 
-    const { error } = await supabase.from('orders').delete().eq('id', id);
-    if (error) {
-      toast.error('فشل في حذف الطلب');
-    } else {
-      // Reset order number sequence to continue from max existing order number
-      await supabase.rpc('reset_order_number_sequence');
-      toast.success('تم حذف الطلب');
-      loadOrders(false);
+      if (orderRes.data) {
+        await saveDeletedOrderSnapshot({
+          id,
+          deleted_at: new Date().toISOString(),
+          version_id: orderRes.data.version_id || targetVersionId,
+          order: orderRes.data,
+          items,
+          refunds,
+          deposits: depositsRes.data || [],
+          discounts,
+        });
+      }
+
+      // Restore stock for all items
+      for (const item of items) {
+        const { data: product } = await supabase
+          .from('products')
+          .select('stock_quantity, description')
+          .eq('id', item.product_id)
+          .single();
+        if (product) {
+          const mult = getDescriptionMultiplier(item.product_description || product.description);
+          await supabase
+            .from('products')
+            .update({ stock_quantity: product.stock_quantity + item.quantity * mult })
+            .eq('id', item.product_id);
+        }
+      }
+
+      // Clean up refund rows and saved item discounts linked to this order
+      await Promise.all([
+        supabase.from('order_refunds').delete().eq('order_id', id),
+        deleteOrderDiscounts(id),
+      ]);
+
+      const { error } = await supabase.from('orders').delete().eq('id', id);
+      if (error) {
+        // Roll back snapshot if order delete failed
+        await permanentlyDeleteSnapshot(id).catch(() => {});
+        toast.error('فشل في حذف الطلب');
+      } else {
+        await supabase.rpc('reset_order_number_sequence');
+        toast.success('تم نقل الطلب إلى المحذوفة مؤخراً');
+        setSelectedOrderIds((prev) => {
+          const next = new Set(prev);
+          next.delete(id);
+          return next;
+        });
+        await Promise.all([loadOrders(false), loadDeletedOrdersList()]);
+      }
+    } catch (err) {
+      console.error('Failed to soft delete order:', err);
+      toast.error('حدث خطأ أثناء حذف الطلب');
+    }
+  };
+
+  const handleRestoreOrder = async (snapshot: DeletedOrderSnapshot) => {
+    setRestoringOrderId(snapshot.id);
+    try {
+      await restoreDeletedOrder(snapshot);
+      toast.success(`تم استعادة الطلب رقم #${snapshot.order.order_number} بنجاح`);
+      await Promise.all([loadOrders(false), loadDeletedOrdersList()]);
+    } catch (err: any) {
+      console.error('Restore order error:', err);
+      toast.error(err?.message || 'فشل في استعادة الطلب');
+    } finally {
+      setRestoringOrderId(null);
+    }
+  };
+
+  const handlePermanentDelete = async (snapshot: DeletedOrderSnapshot) => {
+    if (!confirm(`هل أنت متأكد من حذف الطلب رقم #${snapshot.order.order_number} نهائياً؟ لا يمكن التراجع عن هذا الإجراء.`)) return;
+    try {
+      await permanentlyDeleteSnapshot(snapshot.id);
+      toast.success('تم حذف الطلب نهائياً');
+      setDeletedOrders((prev) => prev.filter((d) => d.id !== snapshot.id));
+    } catch (err) {
+      console.error('Permanent delete error:', err);
+      toast.error('فشل في الحذف النهائي');
+    }
+  };
+
+  const handleEmptyDeletedOrders = async () => {
+    if (deletedOrders.length === 0) return;
+    if (!confirm(`هل أنت متأكد من حذف جميع الطلبات المحذوفة مؤخراً (${deletedOrders.length}) نهائياً؟`)) return;
+    try {
+      await Promise.all(deletedOrders.map((s) => permanentlyDeleteSnapshot(s.id)));
+      setDeletedOrders([]);
+      toast.success('تم تفريغ المحذوفة مؤخراً بنجاح');
+    } catch (err) {
+      console.error('Empty deleted orders error:', err);
+      toast.error('فشل في تفريغ المحذوفة مؤخراً');
     }
   };
 
@@ -914,6 +1018,18 @@ const Orders = () => {
     [filteredOrders, visibleCount]
   );
 
+  const filteredDeletedOrders = useMemo(() => {
+    if (!searchCode.trim()) return deletedOrders;
+    const q = searchCode.trim().toLowerCase();
+    return deletedOrders.filter(
+      (s) =>
+        String(s.order.order_number || '').includes(q) ||
+        String(s.order.phone || '').includes(q) ||
+        String(s.order.customer_name || '').toLowerCase().includes(q) ||
+        (s.order.shop_name && String(s.order.shop_name).toLowerCase().includes(q))
+    );
+  }, [deletedOrders, searchCode]);
+
   if (!activeVersion) {
     return <div className="text-center py-12 text-muted-foreground">جاري التحميل...</div>;
   }
@@ -930,13 +1046,53 @@ const Orders = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          {selectedOrderIds.size > 0 && (
+          {activeTab === 'active' && selectedOrderIds.size > 0 && (
             <Button onClick={handlePrintSelected} className="gap-2">
               <Printer className="h-4 w-4" />
               طباعة ({selectedOrderIds.size}) فاتورة
             </Button>
           )}
+          {activeTab === 'deleted' && deletedOrders.length > 0 && (
+            <Button variant="destructive" onClick={handleEmptyDeletedOrders} className="gap-2">
+              <Trash2 className="h-4 w-4" />
+              تفريغ المحذوفة مؤخراً ({deletedOrders.length})
+            </Button>
+          )}
         </div>
+      </div>
+
+      {/* Tabs: Active Orders vs Recently Deleted */}
+      <div className="flex items-center gap-2 border-b pb-2">
+        <Button
+          variant={activeTab === 'active' ? 'default' : 'outline'}
+          size="sm"
+          onClick={() => setActiveTab('active')}
+          className="gap-2"
+        >
+          <ShoppingCart className="h-4 w-4" />
+          الطلبات الحالية
+          <Badge variant="secondary" className="text-[10px] px-1.5 py-0 h-5">
+            {orders.length}
+          </Badge>
+        </Button>
+        <Button
+          variant={activeTab === 'deleted' ? 'destructive' : 'outline'}
+          size="sm"
+          onClick={() => {
+            setActiveTab('deleted');
+            loadDeletedOrdersList();
+          }}
+          className="gap-2"
+        >
+          <Trash2 className="h-4 w-4" />
+          المحذوفة مؤخراً
+          <Badge
+            variant={activeTab === 'deleted' ? 'secondary' : 'outline'}
+            className="text-[10px] px-1.5 py-0 h-5"
+          >
+            {deletedOrders.length}
+          </Badge>
+        </Button>
       </div>
 
       <div className="flex flex-wrap items-center gap-3">
@@ -949,13 +1105,85 @@ const Orders = () => {
             className="pr-10"
           />
         </div>
-        <div className="w-full sm:w-auto">
-          <QRScanner onScan={handleInvoiceScan} />
-        </div>
+        {activeTab === 'active' && (
+          <div className="w-full sm:w-auto">
+            <QRScanner onScan={handleInvoiceScan} />
+          </div>
+        )}
       </div>
 
-
-      {loading ? (
+      {activeTab === 'deleted' ? (
+        loadingDeleted ? (
+          <div className="text-center py-12 text-muted-foreground">جاري التحميل...</div>
+        ) : filteredDeletedOrders.length === 0 ? (
+          <Card className="border-dashed">
+            <CardContent className="flex flex-col items-center py-12">
+              <Trash2 className="h-12 w-12 text-muted-foreground mb-4 opacity-50" />
+              <p className="text-muted-foreground">لا توجد طلبات محذوفة مؤخراً</p>
+            </CardContent>
+          </Card>
+        ) : (
+          <div className="space-y-4">
+            {filteredDeletedOrders.map((snapshot) => {
+              const ord = snapshot.order;
+              const isRestoring = restoringOrderId === snapshot.id;
+              return (
+                <Card key={snapshot.id} className="border-destructive/30 bg-destructive/5">
+                  <CardContent className="p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-4">
+                        <div className="text-3xl font-bold text-destructive/80">#{ord.order_number}</div>
+                        <div>
+                          <p className="font-bold">{ord.customer_name}</p>
+                          <p className="text-sm text-muted-foreground" dir="ltr">{ord.phone}</p>
+                          <p className="text-xs text-muted-foreground">
+                            📅 تاريخ الطلب: {new Date(ord.created_at).toLocaleDateString('ar-EG', { year: 'numeric', month: 'short', day: 'numeric' })}
+                          </p>
+                          <p className="text-xs text-destructive font-medium mt-0.5">
+                            🗑️ تاريخ الحذف: {new Date(snapshot.deleted_at).toLocaleString('ar-EG', { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-3">
+                        <div className="text-left">
+                          <Badge variant="outline" className="text-xs">
+                            {snapshot.items?.length || 0} منتج
+                          </Badge>
+                          <p className="text-lg font-bold text-foreground mt-1">
+                            {Number(ord.total || 0).toFixed(2)} ج.م
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={isRestoring}
+                            onClick={() => handleRestoreOrder(snapshot)}
+                            className="gap-1.5 border-emerald-600 text-emerald-700 hover:bg-emerald-50 dark:hover:bg-emerald-950/30"
+                          >
+                            <RotateCcw className="h-4 w-4" />
+                            {isRestoring ? 'جاري الاستعادة...' : 'استعادة'}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="destructive"
+                            disabled={isRestoring}
+                            onClick={() => handlePermanentDelete(snapshot)}
+                            className="gap-1.5"
+                          >
+                            <Trash2 className="h-4 w-4" />
+                            حذف نهائي
+                          </Button>
+                        </div>
+                      </div>
+                    </div>
+                  </CardContent>
+                </Card>
+              );
+            })}
+          </div>
+        )
+      ) : loading ? (
         <div className="text-center py-12 text-muted-foreground">جاري التحميل...</div>
       ) : filteredOrders.length === 0 ? (
         <Card className="border-dashed">

@@ -11,6 +11,14 @@ import { supabase } from '@/integrations/supabase/client';
 import { toast } from 'sonner';
 import Header from '@/components/Header';
 import ProductImage from '@/components/ProductImage';
+import ItemDiscountControl from '@/components/ItemDiscountControl';
+import {
+  OrderDiscountsMap,
+  calculateDiscountAmount,
+  calculateGrossItemTotal,
+  formatDiscountLabel,
+  saveOrderDiscounts,
+} from '@/lib/orderDiscounts';
 import logoImage from '@/assets/bambino-logo.jpg';
 import { silentPrintHtml } from '@/lib/silentPrint';
 
@@ -222,7 +230,7 @@ const sendTelegramNotificationClientSide = async (payload: any) => {
       return;
     }
 
-    const { orderNumber, branch, customerName, shopName, phone, address, items, subtotal, total, depositAmount, depositMethod, extraInfo, lowStockProducts, staffName } = payload;
+    const { orderNumber, branch, customerName, shopName, phone, address, items, grossSubtotal, totalDiscount, subtotal, total, depositAmount, depositMethod, extraInfo, lowStockProducts, staffName } = payload;
 
     const escapeMarkdown = (text: any): string => {
       if (text === null || text === undefined) return '';
@@ -250,12 +258,22 @@ const sendTelegramNotificationClientSide = async (payload: any) => {
         message += `${index + 1}\\. ${escapeMarkdown(item.name)}\n`;
         message += `   الكود: ${escapeMarkdown(item.code)}\n`;
         message += `   الكمية: ${escapeMarkdown(item.quantity)}\n`;
-        message += `   السعر: ${escapeMarkdown(item.price)} ج\\.م\n\n`;
+        message += `   السعر: ${escapeMarkdown(item.price)} ج\\.م\n`;
+        if (item.discountLabel) {
+          message += `   🏷️ خصم: ${escapeMarkdown(item.discountLabel)}\n`;
+        }
+        message += `\n`;
       });
     }
 
     message += `━━━━━━━━━━━━━━━━\n`;
-    message += `💰 *الإجمالي:* ${escapeMarkdown(subtotal)} ج\\.م\n`;
+    if (totalDiscount && totalDiscount > 0) {
+      message += `💰 *الإجمالي قبل الخصم:* ${escapeMarkdown((grossSubtotal ?? subtotal).toFixed(2))} ج\\.م\n`;
+      message += `🏷️ *إجمالي الخصم:* \\-${escapeMarkdown(Number(totalDiscount).toFixed(2))} ج\\.م\n`;
+      message += `💵 *الصافي بعد الخصم:* ${escapeMarkdown(Number(subtotal).toFixed(2))} ج\\.م\n`;
+    } else {
+      message += `💰 *الإجمالي:* ${escapeMarkdown(subtotal)} ج\\.م\n`;
+    }
     if (depositAmount > 0) {
       const methodLabel = depositMethod === 'instapay' ? 'InstaPay' : 
                          depositMethod === 'vodafone_cash' ? 'فودافون كاش' : 'كاش';
@@ -316,11 +334,14 @@ const sendTelegramNotificationClientSide = async (payload: any) => {
 
 const Checkout = () => {
   const navigate = useNavigate();
-  const { items, subtotal, clearCart, extraInfo } = useCart();
+  const { items, itemDiscounts, setItemDiscount, grossSubtotal, totalDiscount, subtotal, clearCart, extraInfo } = useCart();
   const [loading, setLoading] = useState(false);
   const [orderNumber, setOrderNumber] = useState<number | null>(null);
   const [orderDetails, setOrderDetails] = useState<{
     items: typeof items;
+    discounts: OrderDiscountsMap;
+    grossSubtotal: number;
+    totalDiscount: number;
     subtotal: number;
     total: number;
     depositAmount: number;
@@ -563,11 +584,36 @@ const Checkout = () => {
           version_id: versionId,
         }));
 
-        const { error: itemsError } = await supabase
+        const { data: insertedItems, error: itemsError } = await supabase
           .from('order_items')
-          .insert(orderItemsWithId);
+          .insert(orderItemsWithId)
+          .select('id, product_id');
 
         if (itemsError) throw itemsError;
+
+        // Map cart item discounts to the newly created order_items IDs and persist them
+        if (insertedItems && Object.keys(itemDiscounts).length > 0) {
+          const orderDiscountsToSave: OrderDiscountsMap = {};
+          const usedInsertedIds = new Set<string>();
+          for (const cartItem of items) {
+            const disc = itemDiscounts[cartItem.id];
+            if (!disc || disc.value <= 0) continue;
+            const match = insertedItems.find(
+              (row) => row.product_id === cartItem.productId && !usedInsertedIds.has(row.id)
+            );
+            if (match) {
+              usedInsertedIds.add(match.id);
+              orderDiscountsToSave[match.id] = disc;
+            }
+          }
+          if (Object.keys(orderDiscountsToSave).length > 0) {
+            try {
+              await saveOrderDiscounts(order.id, versionId, orderDiscountsToSave);
+            } catch (discErr) {
+              console.error('Failed to save order discounts:', discErr);
+            }
+          }
+        }
       }
 
       // Mark customer as old after successful order so they appear in old customer search next time
@@ -613,12 +659,24 @@ const Checkout = () => {
         phone: formData.phone,
         address: formData.address,
         staffName: staffData?.name || null,
-        items: items.map(item => ({
-          name: item.name,
-          code: item.code,
-          quantity: item.quantity,
-          price: item.price,
-        })),
+        items: items.map(item => {
+          const gross = calculateGrossItemTotal({
+            price: item.price,
+            quantity: item.quantity,
+            product_description: item.description,
+          });
+          const disc = itemDiscounts[item.id];
+          const discAmt = calculateDiscountAmount(gross, disc);
+          return {
+            name: item.name,
+            code: item.code,
+            quantity: item.quantity,
+            price: item.price,
+            discountLabel: discAmt > 0 && disc ? formatDiscountLabel(disc, gross) : '',
+          };
+        }),
+        grossSubtotal,
+        totalDiscount,
         subtotal,
         total,
         depositAmount: formData.depositAmount,
@@ -634,6 +692,9 @@ const Checkout = () => {
       // Store order details for WhatsApp invoice
       setOrderDetails({
         items: [...items],
+        discounts: { ...itemDiscounts },
+        grossSubtotal,
+        totalDiscount,
         subtotal,
         total,
         depositAmount: formData.depositAmount,
@@ -794,16 +855,31 @@ const Checkout = () => {
     
     orderDetails.items.forEach((item, index) => {
       const multiplier = getDescriptionMultiplier(item.description);
-      const itemTotal = calculateItemTotal(item);
+      const gross = calculateItemTotal(item);
+      const disc = orderDetails.discounts?.[item.id];
+      const discAmt = calculateDiscountAmount(gross, disc);
+      const net = Math.max(0, gross - discAmt);
       const displayQty = multiplier > 1 ? item.quantity * multiplier : item.quantity;
       invoiceText += `${index + 1}. ${item.name}\n`;
       invoiceText += `   الكود: ${item.code}\n`;
       invoiceText += `   الكمية: ${displayQty}\n`;
-      invoiceText += `   الإجمالي: ${itemTotal.toFixed(2)} ج.م\n\n`;
+      if (discAmt > 0 && disc) {
+        invoiceText += `   قبل الخصم: ${gross.toFixed(2)} ج.م\n`;
+        invoiceText += `   🏷️ خصم: ${formatDiscountLabel(disc, gross)}\n`;
+        invoiceText += `   بعد الخصم: ${net.toFixed(2)} ج.م\n\n`;
+      } else {
+        invoiceText += `   الإجمالي: ${gross.toFixed(2)} ج.م\n\n`;
+      }
     });
     
     invoiceText += `━━━━━━━━━━━━━━━━\n`;
-    invoiceText += `💰 *الإجمالي الفرعي:* ${orderDetails.subtotal.toFixed(2)} ج.م\n`;
+    if (orderDetails.totalDiscount > 0) {
+      invoiceText += `💰 *الإجمالي قبل الخصم:* ${orderDetails.grossSubtotal.toFixed(2)} ج.م\n`;
+      invoiceText += `🏷️ *إجمالي الخصم:* -${orderDetails.totalDiscount.toFixed(2)} ج.م\n`;
+      invoiceText += `💵 *الصافي بعد الخصم:* ${orderDetails.subtotal.toFixed(2)} ج.م\n`;
+    } else {
+      invoiceText += `💰 *الإجمالي الفرعي:* ${orderDetails.subtotal.toFixed(2)} ج.م\n`;
+    }
     if (orderDetails.depositAmount > 0) {
       const methodLabel = orderDetails.depositMethod === 'instapay' ? 'InstaPay' : 
                          orderDetails.depositMethod === 'vodafone_cash' ? 'فودافون كاش' : 'كاش';
@@ -891,28 +967,68 @@ const Checkout = () => {
                 <>
                   {items.map((item) => {
                     const multiplier = getDescriptionMultiplier(item.description);
-                    const itemTotal = calculateItemTotal(item);
+                    const gross = calculateItemTotal(item);
+                    const disc = itemDiscounts[item.id];
+                    const discAmt = calculateDiscountAmount(gross, disc);
+                    const net = Math.max(0, gross - discAmt);
                     return (
-                      <div key={item.id} className="flex gap-3 items-center py-2 border-b border-border last:border-0">
-                        <ProductImage imageUrl={item.imageUrl} alt={item.name} size="sm" />
-                        <div className="flex-1 min-w-0">
-                          <p className="font-medium truncate">{item.name}</p>
-                          <p className="text-sm text-muted-foreground">
-                            {multiplier > 1 
-                              ? `${item.quantity} × ${item.price} × ${multiplier} ج.م`
-                              : `${item.quantity} × ${item.price} ج.م`
-                            }
-                          </p>
+                      <div key={item.id} className="py-3 border-b border-border last:border-0 space-y-2">
+                        <div className="flex gap-3 items-center">
+                          <ProductImage imageUrl={item.imageUrl} alt={item.name} size="sm" />
+                          <div className="flex-1 min-w-0">
+                            <p className="font-medium truncate">{item.name}</p>
+                            <p className="text-xs text-muted-foreground">
+                              {multiplier > 1 
+                                ? `${item.quantity} × ${item.price} × ${multiplier} ج.م`
+                                : `${item.quantity} × ${item.price} ج.م`
+                              }
+                            </p>
+                          </div>
+                          <div className="text-left flex-shrink-0">
+                            {discAmt > 0 ? (
+                              <div className="flex flex-col items-end">
+                                <span className="text-xs line-through text-muted-foreground">{gross.toFixed(2)} ج.م</span>
+                                <span className="font-bold text-emerald-700 dark:text-emerald-400">{net.toFixed(2)} ج.م</span>
+                              </div>
+                            ) : (
+                              <span className="font-bold">{gross.toFixed(2)} ج.م</span>
+                            )}
+                          </div>
                         </div>
-                        <span className="font-bold flex-shrink-0">{itemTotal.toFixed(2)} ج.م</span>
+                        <div className="flex items-center justify-between gap-2 bg-muted/40 rounded-lg px-2.5 py-1.5">
+                          <span className="text-xs font-medium text-muted-foreground">خصم على هذا المنتج:</span>
+                          <ItemDiscountControl
+                            grossTotal={gross}
+                            discount={disc}
+                            live
+                            onChange={(next) => setItemDiscount(item.id, next)}
+                          />
+                        </div>
                       </div>
                     );
                   })}
                   <div className="pt-4 space-y-2">
-                    <div className="flex justify-between">
-                      <span>الإجمالي الفرعي</span>
-                      <span>{subtotal.toFixed(2)} ج.م</span>
-                    </div>
+                    {totalDiscount > 0 ? (
+                      <>
+                        <div className="flex justify-between text-sm text-muted-foreground">
+                          <span>الإجمالي قبل الخصم</span>
+                          <span>{grossSubtotal.toFixed(2)} ج.م</span>
+                        </div>
+                        <div className="flex justify-between text-sm font-bold text-emerald-700 dark:text-emerald-400">
+                          <span>إجمالي الخصم</span>
+                          <span>- {totalDiscount.toFixed(2)} ج.م</span>
+                        </div>
+                        <div className="flex justify-between font-medium">
+                          <span>الصافي بعد الخصم</span>
+                          <span>{subtotal.toFixed(2)} ج.م</span>
+                        </div>
+                      </>
+                    ) : (
+                      <div className="flex justify-between">
+                        <span>الإجمالي الفرعي</span>
+                        <span>{subtotal.toFixed(2)} ج.م</span>
+                      </div>
+                    )}
                     {formData.depositAmount > 0 && (
                       <div className="flex justify-between text-secondary">
                         <span>العربون</span>

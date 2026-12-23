@@ -1,4 +1,10 @@
 import React, { createContext, useContext, useState, useCallback, useEffect } from 'react';
+import {
+  ItemDiscount,
+  OrderDiscountsMap,
+  calculateGrossItemTotal,
+  calculateDiscountAmount,
+} from '@/lib/orderDiscounts';
 
 export interface CartItem {
   id: string;
@@ -22,7 +28,7 @@ export const getDescriptionMultiplier = (description?: string | null): number =>
   return 1;
 };
 
-// Calculate item total with description multiplier
+// Calculate item gross total with description multiplier
 export const calculateItemTotal = (item: CartItem): number => {
   const multiplier = getDescriptionMultiplier(item.description);
   return item.price * item.quantity * multiplier;
@@ -30,11 +36,15 @@ export const calculateItemTotal = (item: CartItem): number => {
 
 interface CartContextType {
   items: CartItem[];
+  itemDiscounts: OrderDiscountsMap;
+  setItemDiscount: (id: string, discount: ItemDiscount | null) => void;
   addItem: (product: Omit<CartItem, 'id' | 'quantity'>, quantity?: number) => void;
   removeItem: (id: string) => void;
   updateQuantity: (id: string, quantity: number) => void;
   clearCart: () => void;
   totalItems: number;
+  grossSubtotal: number;
+  totalDiscount: number;
   subtotal: number;
   extraInfo: string;
   setExtraInfo: (info: string) => void;
@@ -43,6 +53,7 @@ interface CartContextType {
 const CartContext = createContext<CartContextType | undefined>(undefined);
 
 const CART_STORAGE_KEY = 'bambino_cart';
+const CART_DISCOUNTS_STORAGE_KEY = 'bambino_cart_discounts';
 const EXTRA_INFO_STORAGE_KEY = 'bambino_extra_info';
 
 export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -52,6 +63,14 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return stored ? JSON.parse(stored) : [];
     } catch {
       return [];
+    }
+  });
+  const [itemDiscounts, setItemDiscounts] = useState<OrderDiscountsMap>(() => {
+    try {
+      const stored = localStorage.getItem(CART_DISCOUNTS_STORAGE_KEY);
+      return stored ? JSON.parse(stored) : {};
+    } catch {
+      return {};
     }
   });
   const [extraInfo, setExtraInfo] = useState<string>(() => {
@@ -71,6 +90,15 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, [items]);
 
+  // Persist cart item discounts to localStorage
+  useEffect(() => {
+    try {
+      localStorage.setItem(CART_DISCOUNTS_STORAGE_KEY, JSON.stringify(itemDiscounts));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [itemDiscounts]);
+
   // Persist extraInfo to localStorage
   useEffect(() => {
     try {
@@ -79,6 +107,21 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
       // Ignore storage errors
     }
   }, [extraInfo]);
+
+  const setItemDiscount = useCallback((id: string, discount: ItemDiscount | null) => {
+    setItemDiscounts(prev => {
+      const next = { ...prev };
+      if (discount && discount.value > 0) {
+        next[id] = {
+          type: discount.type === 'percent' ? 'percent' : 'amount',
+          value: discount.type === 'percent' ? Math.min(100, discount.value) : discount.value,
+        };
+      } else {
+        delete next[id];
+      }
+      return next;
+    });
+  }, []);
 
   const addItem = useCallback((product: Omit<CartItem, 'id' | 'quantity'>, quantity = 1) => {
     setItems(prev => {
@@ -96,6 +139,12 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const removeItem = useCallback((id: string) => {
     setItems(prev => prev.filter(item => item.id !== id));
+    setItemDiscounts(prev => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
   }, []);
 
   const updateQuantity = useCallback((id: string, quantity: number) => {
@@ -110,9 +159,11 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const clearCart = useCallback(() => {
     setItems([]);
+    setItemDiscounts({});
     setExtraInfo('');
     try {
       localStorage.removeItem(CART_STORAGE_KEY);
+      localStorage.removeItem(CART_DISCOUNTS_STORAGE_KEY);
       localStorage.removeItem(EXTRA_INFO_STORAGE_KEY);
     } catch {
       // Ignore storage errors
@@ -120,11 +171,43 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, []);
 
   const totalItems = items.reduce((sum, item) => sum + item.quantity, 0);
-  const subtotal = items.reduce((sum, item) => sum + calculateItemTotal(item), 0);
+  const grossSubtotal = items.reduce(
+    (sum, item) =>
+      sum +
+      calculateGrossItemTotal({
+        price: item.price,
+        quantity: item.quantity,
+        product_description: item.description,
+      }),
+    0
+  );
+  const totalDiscount = items.reduce((sum, item) => {
+    const gross = calculateGrossItemTotal({
+      price: item.price,
+      quantity: item.quantity,
+      product_description: item.description,
+    });
+    return sum + calculateDiscountAmount(gross, itemDiscounts[item.id]);
+  }, 0);
+  const subtotal = Math.max(0, grossSubtotal - totalDiscount);
 
   return (
     <CartContext.Provider
-      value={{ items, addItem, removeItem, updateQuantity, clearCart, totalItems, subtotal, extraInfo, setExtraInfo }}
+      value={{
+        items,
+        itemDiscounts,
+        setItemDiscount,
+        addItem,
+        removeItem,
+        updateQuantity,
+        clearCart,
+        totalItems,
+        grossSubtotal,
+        totalDiscount,
+        subtotal,
+        extraInfo,
+        setExtraInfo,
+      }}
     >
       {children}
     </CartContext.Provider>
