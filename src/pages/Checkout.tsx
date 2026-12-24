@@ -334,7 +334,20 @@ const sendTelegramNotificationClientSide = async (payload: any) => {
 
 const Checkout = () => {
   const navigate = useNavigate();
-  const { items, itemDiscounts, setItemDiscount, grossSubtotal, totalDiscount, subtotal, clearCart, extraInfo } = useCart();
+  const {
+    items,
+    itemDiscounts,
+    setItemDiscount,
+    grossSubtotal,
+    totalDiscount,
+    subtotal,
+    clearCart,
+    extraInfo,
+    checkoutDraft: formData,
+    setCheckoutDraft: setFormData,
+    isOldCustomerDraft: isOldCustomer,
+    setIsOldCustomerDraft: setIsOldCustomer,
+  } = useCart();
   const [loading, setLoading] = useState(false);
   const [orderNumber, setOrderNumber] = useState<number | null>(null);
   const [orderDetails, setOrderDetails] = useState<{
@@ -353,22 +366,9 @@ const Checkout = () => {
     branch: string;
     extraInfo: string;
   } | null>(null);
-  const [isOldCustomer, setIsOldCustomer] = useState(false);
   const [customerSearch, setCustomerSearch] = useState('');
   const [showCustomerDropdown, setShowCustomerDropdown] = useState(false);
   const [dbCustomers, setDbCustomers] = useState<typeof oldCustomersData>([]);
-  
-  const [formData, setFormData] = useState({
-    name: '',
-    shopName: '',
-    phone: '',
-    address: '',
-    branch: '',
-    deliveryDate: '',
-    shippingCompany: '',
-    depositMethod: 'cash',
-    depositAmount: 0,
-  });
 
   const total = subtotal - formData.depositAmount;
 
