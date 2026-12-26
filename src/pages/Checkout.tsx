@@ -11,7 +11,6 @@ import { supabase } from '@/integrations/supabase/client';
 import { toast } from 'sonner';
 import Header from '@/components/Header';
 import ProductImage from '@/components/ProductImage';
-import ItemDiscountControl from '@/components/ItemDiscountControl';
 import {
   OrderDiscountsMap,
   calculateDiscountAmount,
@@ -337,7 +336,6 @@ const Checkout = () => {
   const {
     items,
     itemDiscounts,
-    setItemDiscount,
     grossSubtotal,
     totalDiscount,
     subtotal,
@@ -972,37 +970,31 @@ const Checkout = () => {
                     const discAmt = calculateDiscountAmount(gross, disc);
                     const net = Math.max(0, gross - discAmt);
                     return (
-                      <div key={item.id} className="py-3 border-b border-border last:border-0 space-y-2">
-                        <div className="flex gap-3 items-center">
-                          <ProductImage imageUrl={item.imageUrl} alt={item.name} size="sm" />
-                          <div className="flex-1 min-w-0">
-                            <p className="font-medium truncate">{item.name}</p>
-                            <p className="text-xs text-muted-foreground">
-                              {multiplier > 1 
-                                ? `${item.quantity} × ${item.price} × ${multiplier} ج.م`
-                                : `${item.quantity} × ${item.price} ج.م`
-                              }
+                      <div key={item.id} className="flex gap-3 items-center py-2.5 border-b border-border last:border-0">
+                        <ProductImage imageUrl={item.imageUrl} alt={item.name} size="sm" />
+                        <div className="flex-1 min-w-0">
+                          <p className="font-medium truncate">{item.name}</p>
+                          <p className="text-xs text-muted-foreground">
+                            {multiplier > 1 
+                              ? `${item.quantity} × ${item.price} × ${multiplier} ج.م`
+                              : `${item.quantity} × ${item.price} ج.م`
+                            }
+                          </p>
+                          {discAmt > 0 && disc && (
+                            <p className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400 mt-0.5">
+                              🏷️ خصم: {formatDiscountLabel(disc, gross)}
                             </p>
-                          </div>
-                          <div className="text-left flex-shrink-0">
-                            {discAmt > 0 ? (
-                              <div className="flex flex-col items-end">
-                                <span className="text-xs line-through text-muted-foreground">{gross.toFixed(2)} ج.م</span>
-                                <span className="font-bold text-emerald-700 dark:text-emerald-400">{net.toFixed(2)} ج.م</span>
-                              </div>
-                            ) : (
-                              <span className="font-bold">{gross.toFixed(2)} ج.م</span>
-                            )}
-                          </div>
+                          )}
                         </div>
-                        <div className="flex items-center justify-between gap-2 bg-muted/40 rounded-lg px-2.5 py-1.5">
-                          <span className="text-xs font-medium text-muted-foreground">خصم على هذا المنتج:</span>
-                          <ItemDiscountControl
-                            grossTotal={gross}
-                            discount={disc}
-                            live
-                            onChange={(next) => setItemDiscount(item.id, next)}
-                          />
+                        <div className="text-left flex-shrink-0">
+                          {discAmt > 0 ? (
+                            <div className="flex flex-col items-end">
+                              <span className="text-xs line-through text-muted-foreground">{gross.toFixed(2)} ج.م</span>
+                              <span className="font-bold text-emerald-700 dark:text-emerald-400">{net.toFixed(2)} ج.م</span>
+                            </div>
+                          ) : (
+                            <span className="font-bold">{gross.toFixed(2)} ج.م</span>
+                          )}
                         </div>
                       </div>
                     );
